@@ -14,16 +14,16 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
 import numpy as np
 import tensorflow as tf
 import xarray as xr
 import pandas as pd
-from skimage.exposure import match_histograms
 
 from nc2grib import Netcdf2Grib
 
@@ -56,6 +56,7 @@ from score_based_da import (
 import utils
 from utils import setup_logging
 from diagnostics import compute_diagnostics
+from cf_attributes import apply_cf_attributes, get_cf_encoding
 from compute_pmm import compute_PMM
 
 logger = None
@@ -232,7 +233,6 @@ class WeatherForecaster:
         gfs_channels: Optional[int] = None,
         static_channels: Optional[int] = None,
         pmm_alpha: float = 0.65,
-        use_nudging: bool = True,
         diffusion_sampler: str = "dpmpp-2m",
         noise_rho: float = 0.9,
     ):
@@ -245,7 +245,6 @@ class WeatherForecaster:
         self.use_diffusion = use_diffusion
         self.lead_hours = lead_hours
         self.pmm_alpha = pmm_alpha
-        self.use_nudging = use_nudging and len(members) > 1
         self.diffusion_sampler = diffusion_sampler
         self.noise_rho = noise_rho
 
@@ -322,7 +321,15 @@ class WeatherForecaster:
                 )
             self.member_anchors[member] = anchor
 
+        # Per-member cumulative precipitation accumulation (diagnostic-only).
+        # This is not part of the model state; it is maintained separately so we can
+        # write an APCP_TOTAL field alongside the hourly APCP output.
+        self.apcp_total_state: Dict[int, np.ndarray] = {
+            member: np.zeros((nlat, nlon), dtype=np.float32) for member in self.members
+        }
+
         logger.info("Member anchors initialized; noise will be generated on-the-fly during inference")
+
 
     def _compute_inference_steps(self, args, is_da: bool) -> None:
         num_inference_steps = (
@@ -337,135 +344,6 @@ class WeatherForecaster:
             num_inference_steps,
             "data assimilation" if is_da else "forecasting",
         )
-
-    def _compute_pmm_mean(self, member_outputs: Dict[int, np.ndarray], method: int = 2) -> Tuple[np.ndarray, List[int]]:
-        """Compute PMM mean for REFC and APCP channels only.
-
-        Args:
-            member_outputs: Dict mapping member -> array shape (1, H, W, C) or (H, W, C)
-            method: PMM method (1 or 2)
-
-        Returns:
-            Tuple of (pmm_values, channel_indices)
-            - pmm_values: shape (H, W, num_pmm_channels) containing only REFC/APCP
-            - channel_indices: list of channel indices for REFC/APCP
-        """
-        if not member_outputs:
-            raise ValueError("member_outputs is empty; cannot compute PMM")
-
-        # Identify REFC and APCP channel indices
-        pl_vars = self.metadata['pl_vars']
-        sfc_vars = self.metadata['sfc_vars']
-        levels = self.metadata['levels']
-        num_pl_channels = len(pl_vars) * len(levels)
-        
-        pmm_channels = []
-        for var_name in ['REFC', 'APCP']:
-            if var_name in sfc_vars:
-                sfc_idx = sfc_vars.index(var_name)
-                channel_idx = num_pl_channels + sfc_idx
-                pmm_channels.append(channel_idx)
-        
-        if not pmm_channels:
-            # No REFC/APCP channels
-            members_sorted = sorted(member_outputs.keys())
-            first_arr = member_outputs[members_sorted[0]]
-            if first_arr.ndim == 4:
-                first_arr = first_arr[0]
-            ny, nx = first_arr.shape[:2]
-            return np.empty((ny, nx, 0), dtype=first_arr.dtype), []
-        
-        # Stack members for PMM computation
-        members_sorted = sorted(member_outputs.keys())
-        stack_list = []
-        for m in members_sorted:
-            arr = member_outputs[m]
-            if arr.ndim == 4:
-                arr = arr[0]
-            stack_list.append(arr)
-        stack = np.stack(stack_list, axis=0)
-        m_count = stack.shape[0]
-        ny, nx, nchan = stack.shape[1:]
-        
-        # Compute PMM only for REFC and APCP channels
-        pmm_results = []
-        valid_channels = []
-        for c in pmm_channels:
-            if c < nchan:
-                channel_stack = np.transpose(stack[:, :, :, c], (1, 2, 0))
-                da = xr.DataArray(
-                    channel_stack,
-                    dims=("latitude", "longitude", "member"),
-                    coords={
-                        "member": np.arange(m_count),
-                    },
-                )
-                pmm_da = compute_PMM(da, method=method)
-                pmm_results.append(pmm_da.values)
-                valid_channels.append(c)
-        
-        if not pmm_results:
-            return np.empty((ny, nx, 0), dtype=stack.dtype), []
-        
-        # Stack PMM results (H, W, num_pmm_channels)
-        pmm_values = np.stack(pmm_results, axis=-1)
-        logger.debug(f"Computed PMM for channels {valid_channels} (REFC/APCP)")
-        return pmm_values, valid_channels
-
-    def _nudge_members_toward_pmm(
-        self,
-        member_outputs: Dict[int, np.ndarray],
-        pmm_values: np.ndarray,
-        pmm_channels: List[int],
-        alpha: float,
-    ) -> Dict[int, np.ndarray]:
-        """Nudge each member towards PMM mean with histogram matching.
-
-        Only applies nudging to REFC and APCP channels; other channels remain unchanged.
-        Blends: blended = alpha * member + (1 - alpha) * PMM
-        Then applies histogram matching: nudged = match_histograms(blended, member)
-        
-        Args:
-            member_outputs: Dict mapping member -> array shape (1, H, W, C) or (H, W, C)
-            pmm_values: PMM values shape (H, W, num_pmm_channels) for REFC/APCP only
-            pmm_channels: List of channel indices corresponding to pmm_values
-            alpha: Blending factor
-        """
-        if not pmm_channels or pmm_values.shape[-1] == 0:
-            # No nudging needed, return original outputs
-            return member_outputs
-        
-        nudged_outputs: Dict[int, np.ndarray] = {}
-        for member, arr in member_outputs.items():
-            if arr.ndim == 4:
-                arr2 = arr[0]
-            else:
-                arr2 = arr
-            
-            # Start with original member data
-            nudged = arr2.copy()
-            
-            # Apply nudging only to REFC and APCP channels
-            for i, c in enumerate(pmm_channels):
-                if c < arr2.shape[-1] and i < pmm_values.shape[-1]:
-                    # Extract single channel
-                    member_channel = arr2[:, :, c]
-                    pmm_channel = pmm_values[:, :, i]
-                    
-                    # Blend with PMM
-                    blended_channel = alpha * member_channel + (1.0 - alpha) * pmm_channel
-                    
-                    # Apply histogram matching to preserve member's distribution
-                    nudged_channel = match_histograms(blended_channel, member_channel, channel_axis=None)
-                    
-                    # Replace channel in output
-                    nudged[:, :, c] = nudged_channel
-            
-            nudged_outputs[member] = nudged[None, ...]
-        
-        logger.debug(f"Applied nudging to channels {pmm_channels} (REFC/APCP)")
-        return nudged_outputs
-
 
 
     def _init_channel_stats(self, ds_norm: xr.Dataset):
@@ -619,6 +497,18 @@ class WeatherForecaster:
             logger.error(f"Failed applying inverse transforms: {e}")
         return ds
 
+    def _decode_apcp_channel(self, output: tf.Tensor, channel_index: int) -> np.ndarray:
+        """Decode one APCP model channel to physical accumulation units."""
+        normalized = np.asarray(output[0, :, :, channel_index].numpy(), dtype=np.float32)
+        transformed = (
+            normalized * self.channel_stds[channel_index]
+            + self.channel_means[channel_index]
+        )
+        return np.asarray(
+            inverse_log_transform_array(transformed),
+            dtype=np.float32,
+        )
+
     def build_single_hour_dataset(
         self,
         init_datetime: datetime,
@@ -626,6 +516,7 @@ class WeatherForecaster:
         lats: np.ndarray,
         lons: np.ndarray,
         forecast_norm: np.ndarray,
+        apcp_total: Optional[np.ndarray] = None,
     ) -> xr.Dataset:
         """Build an xarray.Dataset for a single lead hour from a normalized forecast slice.
 
@@ -636,7 +527,7 @@ class WeatherForecaster:
             forecast_norm: normalized model output for this hour, shape (1, Ny, Nx, C)
 
         Returns:
-            xr.Dataset with dims (time=1, lead_time=1, [level], latitude, longitude)
+            xr.Dataset with dims (lead_time=1, time=1, [level], latitude, longitude)
         """
         t0 = time.time()
 
@@ -645,21 +536,22 @@ class WeatherForecaster:
         # Ensure shape (time=1, Ny, Nx, C)
         if denorm.ndim == 3:
             denorm = denorm[None, ...]
-        times = [hour]
-        ds_hour = self.create_xarray_dataset(init_datetime, times, lats, lons, denorm)
+        lead_times = [hour]
+        valid_times = [init_datetime + timedelta(hours=int(t)) for t in lead_times]
+        ds_hour = self.create_xarray_dataset(init_datetime, lead_times, lats, lons, denorm)
 
         # Inject constants if present in preprocessed NPZ (repeat across lead_time length 1)
         for cname in ["LAND", "OROG"]:
             raw_key = f"{cname}_raw"
             if hasattr(self.data_loader_hrrr, "data") and raw_key in self.data_loader_hrrr.data.files and cname not in ds_hour:
                 cvals = self.data_loader_hrrr.data[raw_key].astype(np.float32)
-                const_4d = np.tile(cvals[None, None, :, :], (1, len(times), 1, 1))
+                const_4d = np.tile(cvals[None, None, :, :], (len(lead_times), 1, 1, 1))
                 ds_hour[cname] = xr.DataArray(
                     const_4d,
-                    dims=("time", "lead_time", "latitude", "longitude"),
+                    dims=("lead_time", "time", "latitude", "longitude"),
                     coords={
-                        "time": [init_datetime],
-                        "lead_time": ("lead_time", times, {"units": "hours"}),
+                        "lead_time": ("lead_time", lead_times),
+                        "time": ("time", valid_times),
                         "latitude": (("latitude", "longitude"), lats),
                         "longitude": (("latitude", "longitude"), lons),
                     },
@@ -672,6 +564,27 @@ class WeatherForecaster:
 
         # compute diagnostics
         ds_hour = compute_diagnostics(ds_hour)
+
+        # Diagnostic-only cumulative precipitation total for each member.
+        # This is intentionally separate from the model-predicted APCP field so the
+        # archived forecast remains hourly-accumulated while the diagnostic total is
+        # cumulative over the whole forecast.
+        if apcp_total is not None:
+            apcp_total_da = xr.DataArray(
+                np.expand_dims(np.expand_dims(apcp_total, axis=0), axis=0),
+                dims=("lead_time", "time", "latitude", "longitude"),
+                coords={
+                    "lead_time": ("lead_time", [hour]),
+                    "time": ("time", [init_datetime + timedelta(hours=int(hour))]),
+                    "latitude": ds_hour["latitude"],
+                    "longitude": ds_hour["longitude"],
+                },
+                name="APCP_TOTAL",
+            )
+            ds_hour["APCP_TOTAL"] = apcp_total_da
+
+        # Apply CF-compliant long_name and units to all variables
+        ds_hour = apply_cf_attributes(ds_hour, init_datetime=init_datetime)
 
         build_time = time.time() - t0
         logger.info(f"Build output dataset in {build_time:.3f}s")
@@ -704,7 +617,10 @@ class WeatherForecaster:
         if mem_str not in {"avg", "spr"}:
             mem_str = f"m{int(member):02d}"
         nc_path = outdir / f"hrrrcast_{mem_str}_f{hour:02d}.nc"
-        ds_hour.to_netcdf(nc_path)
+
+        # Get CF-compliant encoding
+        encoding = get_cf_encoding(ds_hour, init_datetime)
+        ds_hour.to_netcdf(nc_path, encoding=encoding)
 
         write_time = time.time() - t0
         logger.info(f"Wrote NetCDF in {write_time:.3f}s : {nc_path}")
@@ -817,7 +733,8 @@ class WeatherForecaster:
         # version masks
         v4 = (time_coord >= np.datetime64("2021-03-23T00")).astype(np.float32)
         v3 = ((time_coord >= np.datetime64("2018-07-12T00")) & (time_coord < np.datetime64("2021-03-23T00"))).astype(np.float32)
-        # Stack features into shape [B, 6]
+        gfs_v15 = ((time_coord >= np.datetime64("2019-06-01T00")) & (time_coord < np.datetime64("2021-03-23T00"))).astype(np.float32)
+        # Stack features into shape [B, 7]
         features = np.stack([
             np.sin(2 * np.pi * hours / 24.0).astype(np.float32),
             np.cos(2 * np.pi * hours / 24.0).astype(np.float32),
@@ -825,6 +742,7 @@ class WeatherForecaster:
             np.cos(2 * np.pi * doy / 365.0).astype(np.float32),
             v4.astype(np.float32),
             v3.astype(np.float32),
+            gfs_v15.astype(np.float32),
         ], axis=-1)
         return features
 
@@ -834,8 +752,8 @@ class WeatherForecaster:
         def get_encoding_tensor(enc):
             enc = tf.cast(enc, dtype=tf.float32)
             batch_size, lat, lon = tf.shape(enc)[0], self.input_shape[1], self.input_shape[2]
-            enc = tf.reshape(enc, (batch_size, 1, 1, 6))
-            enc = tf.broadcast_to(enc, (batch_size, lat, lon, 6))
+            enc = tf.reshape(enc, (batch_size, 1, 1, 7))
+            enc = tf.broadcast_to(enc, (batch_size, lat, lon, 7))
             return enc
 
         enc = self.compute_time_features(init_times_np, lead_times_np)
@@ -1102,10 +1020,17 @@ class WeatherForecaster:
             except Exception as e:
                 logger.error(f"Failed writing GRIB2 hour {hour} for member {member}: {e}")
 
-        def build_and_submit_hour_outputs(hour: int, data: np.ndarray, member: int) -> None:
+        def build_and_submit_hour_outputs(hour: int, data: np.ndarray, member: int, apcp_total: Optional[np.ndarray] = None) -> None:
             """Build the dataset in a worker, then submit both file writes."""
             try:
-                ds_hour = self.build_single_hour_dataset(init_datetime, hour, lats, lons, data)
+                ds_hour = self.build_single_hour_dataset(
+                    init_datetime,
+                    hour,
+                    lats,
+                    lons,
+                    data,
+                    apcp_total=apcp_total,
+                )
             except Exception as e:
                 logger.error(f"Failed building dataset for hour {hour} member {member}: {e}")
                 return
@@ -1113,24 +1038,29 @@ class WeatherForecaster:
             nc_executor.submit(write_hour_nc, hour, ds_hour, member)
             grib2_executor.submit(write_hour_grib2, hour, ds_hour, member)
 
-        build_executor = ThreadPoolExecutor(max_workers=self.batch_size)
-        nc_executor = ThreadPoolExecutor(max_workers=1)
-        grib2_executor = ThreadPoolExecutor(max_workers=1)
+        build_executor = ThreadPoolExecutor(max_workers=len(self.members))
+        nc_executor = ThreadPoolExecutor(max_workers=1) # Serial: HDF5 not thread safe
+        grib2_executor = ThreadPoolExecutor(max_workers=len(self.members)) # Parallel: locked in save_grib2()
         build_futures = []
 
+        # Semaphore to limit pending build tasks and prevent OOM from too many queued forecasts
+        max_pending_builds = 8
+        build_semaphore = threading.Semaphore(max_pending_builds)
+        
+        def submit_with_backpressure(hour: int, data_tensor: tf.Tensor, member: int, apcp_total: Optional[np.ndarray] = None) -> None:
+            """Submit build task with semaphore-based backpressure control.
+            The tensor->numpy copy happens AFTER semaphore acquisition to prevent
+            memory buildup when the queue is full.
+            """
+            build_semaphore.acquire()  # Block if queue is full
+            data = data_tensor.numpy()  # Copy from GPU to CPU only after semaphore acquired
+            future = build_executor.submit(build_and_submit_hour_outputs, hour, data, member, apcp_total)
+            future.add_done_callback(lambda _: build_semaphore.release())  # Release when done
+            build_futures.append(future)
+
         # Write out hour 0 (f00) products representing the initial state for each member
-        hour0_outputs: Dict[int, np.ndarray] = {
-            member: state_from_hour[member].numpy().copy() for member in self.members
-        }
-        if self.use_nudging:
-            pmm0_values, pmm0_channels = self._compute_pmm_mean(hour0_outputs)
-            nudged_hour0 = self._nudge_members_toward_pmm(hour0_outputs, pmm0_values, pmm0_channels, self.pmm_alpha)
-        else:
-            nudged_hour0 = hour0_outputs
         for member in self.members:
-            build_futures.append(
-                build_executor.submit(build_and_submit_hour_outputs, 0, nudged_hour0[member], member)
-            )
+            submit_with_backpressure(0, state_from_hour[member], member)
 
         # phase shift of GFS forcing input
         num_members = self.num_members
@@ -1165,7 +1095,7 @@ class WeatherForecaster:
             # NOTE: forcing_input no longer includes hour 0, so hour=1 corresponds to index 0
             X_base = tf.concat(
                 [
-                    X[:, :, :, start_pred_noise:-8],
+                    X[:, :, :, start_pred_noise:-(7 + 2)],
                     date_encoding,
                     X[:, :, :, -2:-1],
                     lead_encoding,
@@ -1175,7 +1105,6 @@ class WeatherForecaster:
 
             # Process members in batches
             batch_size = self.batch_size
-            hour_member_outputs: Dict[int, np.ndarray] = {}
             for batch_start in range(0, len(self.members), batch_size):
                 batch_end = min(batch_start + batch_size, len(self.members))
                 batch_members_list = self.members[batch_start:batch_end]
@@ -1219,27 +1148,24 @@ class WeatherForecaster:
                 # Process outputs for each member in batch
                 for batch_idx, member in enumerate(batch_members_list):
                     y = y_batch[batch_idx:batch_idx+1]
-                    
+
+                    apcp_var_index = None
+                    if "APCP" in self.metadata["sfc_vars"]:
+                        pl_count = len(self.metadata["pl_vars"]) * len(self.metadata["levels"])
+                        apcp_var_index = pl_count + self.metadata["sfc_vars"].index("APCP")
+                    apcp_total = None
+                    if apcp_var_index is not None:
+                        apcp_hour = self._decode_apcp_channel(y, apcp_var_index)
+                        apcp_total = self.apcp_total_state[member] + apcp_hour
+                        self.apcp_total_state[member] = apcp_total
+
                     # When we reach a 6-hour boundary, update the reference 
                     # state for this member
                     if hour % rollout_hour == 0:
                         state_from_hour[member] = y
-                    hour_member_outputs[member] = y.numpy().copy()
 
-            # Compute PMM mean for this hour and nudge members before writing (if enabled)
-            if self.use_nudging:
-                pmm_values, pmm_channels = self._compute_pmm_mean(hour_member_outputs)
-                nudged_outputs = self._nudge_members_toward_pmm(
-                    hour_member_outputs, pmm_values, pmm_channels, self.pmm_alpha
-                )
-            else:
-                nudged_outputs = hour_member_outputs
-
-            # Build hourly datasets asynchronously after all members for this hour are computed.
-            for member in self.members:
-                build_futures.append(
-                    build_executor.submit(build_and_submit_hour_outputs, hour, nudged_outputs[member], member)
-                )
+                    # Store the output for this hour and member, then submit write task
+                    submit_with_backpressure(hour, y, member, apcp_total)
 
         # Wait for all background work to complete. Build tasks must drain first so
         # they cannot submit into executors that are already shutting down.
@@ -1256,50 +1182,78 @@ class WeatherForecaster:
 
         logger.info("Autoregressive rollout completed")
 
-    def create_xarray_dataset(self, init_datetime: datetime, times: List[int], 
+    def create_xarray_dataset(self, init_datetime: datetime, lead_times: List[int],
                             lats: np.ndarray, lons: np.ndarray, data: np.ndarray) -> xr.Dataset:
-        """Convert numpy array to xarray.Dataset."""
+        """Convert numpy array to xarray.Dataset.
+        
+        Args:
+            init_datetime: Forecast initialization time
+            lead_times: List of lead times in hours (e.g., [0, 1, 2] for f00, f01, f02)
+            lats, lons: 2D latitude/longitude arrays (Ny, Nx)
+            data: Forecast data with shape (n_times, Ny, Nx, C)
+        
+        Returns:
+            xr.Dataset with CF-1.6 compliant forecast structure with separate time
+            and lead_time dimensions for flexibility in multi-hour output files.
+        """
         data_vars = {}
         var_index = 0
-        
+
         pl_vars = self.metadata['pl_vars']
         sfc_vars = self.metadata['sfc_vars']
-        levels = self.metadata['levels']
-        
-        # Pressure-level variables: (time, level, y, x)
+        # Cast pressure levels to int32 (CF-1.6 disallows int64 for coordinates).
+        levels = np.asarray(self.metadata['levels'], dtype=np.int32)
+
+        # Compute valid times for all forecast steps
+        valid_times = [init_datetime + timedelta(hours=int(t)) for t in lead_times]
+
+        # Pressure-level variables: (lead_time, time, level, latitude, longitude)
+        # CF conventions: non-standard dimensions (lead_time) come before T, Z, Y, X
         for pl_var in pl_vars:
             pl_data = np.transpose(data[..., var_index:var_index+len(levels)], (0, 3, 1, 2))
+            # Add lead_time dimension at axis 0 (leftmost position)
+            pl_data = np.expand_dims(pl_data, axis=0)
             data_vars[pl_var] = xr.DataArray(
-                np.expand_dims(pl_data, 0),
-                dims=("time", "lead_time", "level", "latitude", "longitude"),
+                pl_data,
+                dims=("lead_time", "time", "level", "latitude", "longitude"),
                 coords={
-                    "time": [init_datetime],
-                    "lead_time": ("lead_time", times, {"units": "hours"}),
-                    "level": ("level", levels, {"units": "hPa"}),
+                    "lead_time": ("lead_time", lead_times),
+                    "time": ("time", valid_times),
+                    "level": ("level", levels),
                     "latitude": (("latitude", "longitude"), lats),
                     "longitude": (("latitude", "longitude"), lons),
                 },
                 name=pl_var
             )
             var_index += len(levels)
-        
-        # Surface variables: (time, y, x)
+
+        # Surface variables: (lead_time, time, latitude, longitude)
+        # CF conventions: non-standard dimensions (lead_time) come before T, Y, X
         for sfc_var in sfc_vars:
             sfc_data = data[..., var_index]
+            # Add lead_time dimension at axis 0 (leftmost position)
+            sfc_data = np.expand_dims(sfc_data, axis=0)
             data_vars[sfc_var] = xr.DataArray(
-                np.expand_dims(sfc_data, 0),
-                dims=("time", "lead_time", "latitude", "longitude"),
+                sfc_data,
+                dims=("lead_time", "time", "latitude", "longitude"),
                 coords={
-                    "time": [init_datetime],
-                    "lead_time": ("lead_time", times, {"units": "hours"}),
+                    "lead_time": ("lead_time", lead_times),
+                    "time": ("time", valid_times),
                     "latitude": (("latitude", "longitude"), lats),
                     "longitude": (("latitude", "longitude"), lons),
                 },
                 name=sfc_var
             )
             var_index += 1
-        
+
         ds = xr.Dataset(data_vars)
+
+        # CF-1.6 §4.4.1: scalar forecast_reference_time (model initialization time).
+        ds = ds.assign_coords(
+            forecast_reference_time=xr.DataArray(
+                np.datetime64(init_datetime, "ns"),
+            ),
+        )
 
         return ds
     
@@ -1689,7 +1643,7 @@ def main():
         # Construct additional channels for date, lead time, and step
         nlat = model_input_hrrr.shape[1]
         nlon = model_input_hrrr.shape[2]
-        date_channel = np.ones((1, nlat, nlon, 6), dtype=model_input_hrrr.dtype)
+        date_channel = np.ones((1, nlat, nlon, 7), dtype=model_input_hrrr.dtype)
         lead_channel = np.ones((1, nlat, nlon, 1), dtype=model_input_hrrr.dtype)
         step_channel = np.ones((1, nlat, nlon, 1), dtype=model_input_hrrr.dtype)
 
@@ -1729,7 +1683,6 @@ def main():
                                         gfs_channels=gfs_channels,
                                         static_channels=static_channels,
                                         pmm_alpha=args.pmm_alpha,
-                                        use_nudging=not args.no_nudging,
                                         noise_rho=args.noise_rho)
         
         # Run data assimilation

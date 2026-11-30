@@ -25,6 +25,7 @@ Notes/assumptions:
 import os
 import subprocess
 import time
+import threading
 from datetime import datetime, timedelta
 from typing import Optional, Tuple
 
@@ -32,99 +33,28 @@ import numpy as np
 import xarray as xr
 import grib2io
 
+from cf_attributes import (
+    VARIABLE_METADATA,
+    PRECIP_ACCUMULATION_THRESHOLDS,
+    PROBABILITY_THRESHOLD_MAP,
+)
 from utils import setup_logging
 
 logger = setup_logging("INFO")
 
 
-# Minimal GRIB parameter map: var -> (discipline, category, number, default_surface_type, default_surface_value)
+# Derive GRIB parameter map from consolidated metadata
+# Format: var -> (discipline, category, number, surface_type, surface_value)
 GRIB_PARAM_MAP = {
-    # Pressure level fields
-    "UGRD": (0, 2, 2, 100, None),   # u-wind
-    "VGRD": (0, 2, 3, 100, None),   # v-wind
-    "VVEL": (0, 2, 8, 100, None),   # vertical velocity (Pa/s)
-    "TMP":  (0, 0, 0, 100, None),   # temperature
-    "HGT":  (0, 3, 5, 100, None),   # geopotential height
-    "SPFH": (0, 1, 0, 100, None),   # specific humidity
-    # Surface/height fields
-    "PRES":    (0, 3, 0, 1, None),    # pressure (surface)
-    "MSLMA":   (0, 3, 198, 101, None),# mean sea level pressure
-    "T2M":     (0, 0, 0, 103, 2.0),   # temperature at 2m
-    "UGRD10M": (0, 2, 2, 103, 10.0),
-    "VGRD10M": (0, 2, 3, 103, 10.0),
-    "UGRD80M": (0, 2, 2, 103, 80.0),
-    "VGRD80M": (0, 2, 3, 103, 80.0),
-    "D2M":     (0, 0, 6, 103, 2.0),   # dewpoint at 2m
-    "R2M":     (0, 1, 1, 103, 2.0),   # RH at 2m
-    "SPFH2M":  (0, 1, 0, 103, 2.0),   # specific humidity at 2m
-    "POT2M":   (0, 0, 2, 103, 2.0),   # potential temperature at 2m
-    "TCDC":    (0, 6, 1, 10, None),   # total cloud cover, entire atmosphere
-    "LCDC":    (0, 6, 3, 214, None),  # low cloud cover, entire atmosphere
-    "MCDC":    (0, 6, 4, 224, None),  # medium cloud cover, entire atmosphere
-    "HCDC":    (0, 6, 5, 234, None),  # high cloud cover, entire atmosphere
-    "VIS":     (0, 19, 0, 1, None),   # visibility at surface
-    "APCP":    (0, 1, 8, 1, None),    # total precipitation at surface
-    "HGTCC":   (0, 3, 5, 215, None),  # cloud ceiling height (approx)
-    "CAPE":    (0, 7, 6, 1, None),
-    "CIN":     (0, 7, 7, 1, None),
-    "REFC":    (0, 16, 196, 10, None),# reflectivity, entire atmosphere
-    "LAND":    (2, 0, 0, 1, None),    # land-sea mask
-    "OROG":    (0, 3, 5, 1, None),    # orography
-    # Diagnostic fields - precipitable water
-    "PWAT":    (0, 1, 3, 10, None),   # precipitable water, entire atmosphere
-    # Diagnostic fields - conditional rain/freezing rain
-    "CRAIN":   (0, 1, 33, 1, None),  # conditional rain rate at surface
-    #"RAIN_FRACTION": (0, 1, 194, 1, None), # rain fraction
-    #"RAIN_MASK": (0, 1, 193, 1, None),# rain mask at surface
-    "CFRZR":   (0, 1, 34, 1, None),  # conditional freezing rain at surface
-    #"FRZR_FRACTION": (0, 1, 197, 1, None), # freezing rain fraction
-    #"FRZR_MASK": (0, 1, 196, 1, None),# freezing rain mask at surface
-    #"WARM_LAYER_DEPTH": (0, 3, 192, 1, None), # warm layer depth (hPa)
-    #"COLD_LAYER_DEPTH": (0, 3, 193, 1, None), # cold layer depth (hPa)
-    # Diagnostic fields - wind gust
-    "GUST":    (0, 2, 22, 1, None),   # wind gust at surface
-    #"GUST_FACTOR": (0, 2, 192, 1, None), # empirical gust factor
-    #"GUST_CONV": (0, 2, 193, 1, None),# convective gust enhancement
-    "WIND_10M": (0, 2, 1, 103, 10.0), # 10m wind speed
-    #"WIND_MAX": (0, 2, 194, 1, None), # maximum wind in column
-    # Diagnostic fields - convective parameters (shear)
-    "VUCSH_0_1km": (0, 2, 15, 103, (1000.0, 0.0)),  # U shear rate 1000-0m AGL (layer)
-    "VVCSH_0_1km": (0, 2, 16, 103, (1000.0, 0.0)),  # V shear rate 1000-0m AGL (layer)
-    "VUCSH_0_6km": (0, 2, 15, 103, (6000.0, 0.0)),  # U shear rate 6000-0m AGL (layer)
-    "VVCSH_0_6km": (0, 2, 16, 103, (6000.0, 0.0)),  # V shear rate 6000-0m AGL (layer)
-    # Diagnostic fields - convective parameters (vorticity)
-    "RELV_max_0_1km": (0, 2, 12, 103, (1000.0, 0.0)), # max relative vorticity 1000-0m AGL (layer)
-    "RELV_max_0_2km": (0, 2, 12, 103, (2000.0, 0.0)), # max relative vorticity 2000-0m AGL (layer)
-    # Diagnostic fields - storm motion
-    "USTM_0_6km":    (0, 2, 194, 103, (0.0, 6000.0)),  # U-component storm motion 6000-0m AGL (layer)
-    "VSTM_0_6km":    (0, 2, 195, 103, (0.0, 6000.0)),  # V-component storm motion 6000-0m AGL (layer)
-    # Diagnostic fields - helicity
-    "HLCY_0_1km": (0, 7, 8, 103, (1000.0, 0.0)),  # storm-relative helicity 1000-0m AGL (layer)
-    "HLCY_0_3km": (0, 7, 8, 103, (3000.0, 0.0)),  # storm-relative helicity 3000-0m AGL (layer)
-    # Diagnostic fields - updraft helicity
-    "MXUPHL_max_0_2km": (0, 7, 199, 103, (2000.0, 0.0)),  # max updraft helicity 2000-0m AGL (layer)
-    "MNUPHL_min_0_2km": (0, 7, 200, 103, (2000.0, 0.0)),  # min updraft helicity 2000-0m AGL (layer)
-    "MXUPHL_max_0_3km": (0, 7, 199, 103, (3000.0, 0.0)),  # max updraft helicity 3000-0m AGL (layer)
-    "MNUPHL_min_0_3km": (0, 7, 200, 103, (3000.0, 0.0)),  # min updraft helicity 3000-0m AGL (layer)
-    "MXUPHL_max_2_5km": (0, 7, 199, 103, (5000.0, 2000.0)),  # max updraft helicity 5000-2000m AGL (layer)
-    "MNUPHL_min_2_5km": (0, 7, 200, 103, (5000.0, 2000.0)),  # min updraft helicity 5000-2000m AGL (layer)
-    # Diagnostic fields - vertical velocity extrema
-    "MAXUVV_max_100_1000mb": (0, 2, 220, 100, (10000.0, 100000.0)),  # max upward vert velocity 100-1000mb (layer, in Pa)
-    "MAXDVV_max_100_1000mb": (0, 2, 221, 100, (10000.0, 100000.0)),  # max downward vert velocity 100-1000mb (layer, in Pa)
-    # Diagnostic fields - 0C isotherm
-    "HGT_0C":  (0, 3, 5, 4, None),    # height AGL at 0C isotherm
-    "UGRD_0C": (0, 2, 2, 4, None),    # U-wind at 0C isotherm
-    "VGRD_0C": (0, 2, 3, 4, None),    # V-wind at 0C isotherm
-    "WIND_0C": (0, 2, 1, 4, None),    # wind speed at 0C isotherm
-    "SPFH_0C": (0, 1, 0, 4, None),    # specific humidity at 0C isotherm
-    #"DU_SFC_0C": (0, 2, 192, 4, None),# U-wind shear surface to 0C
-    #"DV_SFC_0C": (0, 2, 193, 4, None),# V-wind shear surface to 0C
-    #"SHEAR_SFC_0C": (0, 2, 194, 4, None), # wind shear magnitude surface to 0C
-    "RH_0C":   (0, 1, 1, 4, None),    # relative humidity at 0C isotherm
+    var: meta["grib2"]
+    for var, meta in VARIABLE_METADATA.items()
+    if "grib2" in meta
 }
 
-
 class Netcdf2Grib:
+    # Class-level lock for grib2io operations (g2c library may not be thread-safe)
+    _grib2io_lock = threading.Lock()
+
     def __init__(self, section3: Optional[np.ndarray] = None, pdtn_default: int = 0, drtn_default: int = 3):
         self.section3 = self._resolve_section3(section3)
         self.pdtn_default = pdtn_default
@@ -238,6 +168,90 @@ class Netcdf2Grib:
                 f"Error: {e}"
             )
 
+    def _apply_accumulation_metadata(
+        self,
+        msg: grib2io.Grib2Message,
+        ref_time: datetime,
+        lead_hour: int,
+        var_name: str,
+        accumulation_hours: Optional[int] = None,
+    ) -> None:
+        # GRIB2 accumulation fields are not instantaneous forecasts.
+        # APCP (hourly accumulation) spans [lead-1, lead]. APCP_TOTAL is a cumulative
+        # diagnostic from the forecast start, so it should begin at step 0.
+        if accumulation_hours is not None:
+            start_hour = max(int(lead_hour) - int(accumulation_hours), 0)
+        else:
+            start_hour = 0 if var_name == "APCP_TOTAL" else max(int(lead_hour) - 1, 0)
+        end_hour = int(lead_hour)
+        duration_hours = end_hour - start_hour
+        end_time = ref_time + timedelta(hours=end_hour)
+
+        # Product Definition Template 8 represents an interval as a forecast
+        # time at the beginning of the interval plus its duration.
+        msg.leadTime = timedelta(hours=start_hour)
+        msg.yearOfEndOfTimePeriod = end_time.year
+        msg.monthOfEndOfTimePeriod = end_time.month
+        msg.dayOfEndOfTimePeriod = end_time.day
+        msg.hourOfEndOfTimePeriod = end_time.hour
+        msg.minuteOfEndOfTimePeriod = end_time.minute
+        msg.secondOfEndOfTimePeriod = end_time.second
+        msg.numberOfTimeRanges = 1
+        msg.numberOfMissingValues = 0
+        msg.statisticalProcess = 1  # Code Table 4.10: accumulation
+        msg.typeOfTimeIncrementOfStatisticalProcess = 2  # Code Table 4.11
+        msg.unitOfTimeRangeOfStatisticalProcess = 1  # hours
+        msg.timeRangeOfStatisticalProcess = duration_hours
+        msg.unitOfTimeRangeOfSuccessiveFields = 1  # hours
+        msg.timeIncrementOfSuccessiveFields = 0
+
+    def _apply_probability_metadata(
+        self,
+        msg: grib2io.Grib2Message,
+        var_name: str,
+        probability_threshold: Optional[float],
+        probability_operator: str,
+        base_variable: Optional[str] = None,
+        accumulation_hours: Optional[int] = None,
+    ) -> None:
+        if probability_threshold is None:
+            return
+
+        # PDT 5/9 represent probability forecasts. Code Table 4.9 uses the lower
+        # limit for "below" and the upper limit for "above".
+        probability_type = 1 if probability_operator == ">" else 0
+        threshold_value = float(probability_threshold)
+        parsed = self._parse_probability_var_name(var_name)
+        probability_number = 1
+        total_probabilities = 1
+        base_var = base_variable
+        if base_var is None and parsed is not None:
+            base_var = parsed[0]
+        if base_var == "APCP" and accumulation_hours in PRECIP_ACCUMULATION_THRESHOLDS:
+            thresholds = PRECIP_ACCUMULATION_THRESHOLDS[accumulation_hours]
+            total_probabilities = len(thresholds)
+            probability_number = next(
+                index
+                for index, configured_threshold in enumerate(thresholds, start=1)
+                if abs(float(configured_threshold) - threshold_value) < 1e-6
+            )
+        elif base_var in PROBABILITY_THRESHOLD_MAP:
+            thresholds = PROBABILITY_THRESHOLD_MAP[base_var]["thresholds"]
+            total_probabilities = len(thresholds)
+            probability_number = next(
+                index
+                for index, configured_threshold in enumerate(thresholds, start=1)
+                if abs(float(configured_threshold) - threshold_value) < 1e-6
+            )
+
+        msg.forecastProbabilityNumber = probability_number
+        msg.totalNumberOfForecastProbabilities = total_probabilities
+        msg.typeOfProbability = probability_type
+        if probability_operator == ">":
+            msg.thresholdUpperLimit = threshold_value
+        else:
+            msg.thresholdLowerLimit = threshold_value
+
     def _build_message(
         self,
         var_name: str,
@@ -247,6 +261,11 @@ class Netcdf2Grib:
         surface_value: Optional[float] = None,
         pdtn: Optional[int] = None,
         drtn: Optional[int] = None,
+        ensemble_size: Optional[int] = None,
+        probability_threshold: Optional[float] = None,
+        probability_operator: str = ">",
+        base_variable: Optional[str] = None,
+        accumulation_hours: Optional[int] = None,
     ) -> grib2io.Grib2Message:
 
         # 1. Define Section 1 (Identification Section)
@@ -267,17 +286,53 @@ class Netcdf2Grib:
         ], dtype=np.int64)
 
         # 2. Construct message
+        # A lead-zero APCP record is an analysis, not a zero-length forecast
+        # accumulation. Use PDT 8 only once a forecast interval exists.
+        is_accumulation = (
+            probability_threshold is None
+            and int(lead_hour) > 0
+            and var_name in ["APCP", "APCP_TOTAL"]
+        )
+        is_probability_accumulation = (
+            probability_threshold is not None
+            and int(lead_hour) > 0
+            and base_variable == "APCP"
+            and accumulation_hours is not None
+        )
+        message_pdtn = self.pdtn_default if pdtn is None else pdtn
+        if is_accumulation:
+            # grib2io initializes Section 4 from pdtn in the constructor. Changing
+            # productDefinitionTemplateNumber afterward can leave Section 4 using
+            # the old template and fail in some grib2io versions.
+            message_pdtn = 8
+        elif is_probability_accumulation:
+            # PDT 9 is the probability counterpart to PDT 8 and includes the
+            # accumulation interval plus its statistical-processing range.
+            message_pdtn = 9
+        elif probability_threshold is not None:
+            # PDT 5 is a probability forecast at a horizontal level or layer at
+            # a point in time. PDT 8 is for statistical processing over an
+            # interval and requires at least one time-range specification.
+            message_pdtn = 5
         msg = grib2io.Grib2Message(
             section1=section1,
             section3=self.section3,
-            pdtn=self.pdtn_default if pdtn is None else pdtn,
+            pdtn=message_pdtn,
             drtn=self.drtn_default if drtn is None else drtn,
         )
 
+        self._apply_probability_metadata(
+            msg,
+            var_name,
+            probability_threshold,
+            probability_operator,
+            base_variable,
+            accumulation_hours,
+        )
+
         # 3. Set parameter keys
-        if var_name not in GRIB_PARAM_MAP:
-            raise ValueError(f"Unknown variable {var_name} not in GRIB_PARAM_MAP")
-        disc, cat, num, default_surface, _ = GRIB_PARAM_MAP[var_name]
+        parameter_var_name = base_variable if base_variable is not None else var_name
+        disc, cat, num, default_surface, _ = self._get_grib_param_info(parameter_var_name)
         msg.discipline = disc
         msg.parameterCategory = cat
         msg.parameterNumber = num
@@ -310,11 +365,31 @@ class Netcdf2Grib:
 
         # 4. Time metadata
         msg.unitOfForecastTime = 1  # hours
-        msg.leadTime = timedelta(hours=int(lead_hour))
+        if is_accumulation or is_probability_accumulation:
+            # APCP is the previous one-hour accumulation; APCP_TOTAL spans from
+            # forecast initialization through this lead time.
+            accumulation_var = "APCP" if is_probability_accumulation else var_name
+            self._apply_accumulation_metadata(
+                msg,
+                ref_time,
+                lead_hour,
+                accumulation_var,
+                accumulation_hours=accumulation_hours,
+            )
+        else:
+            msg.leadTime = timedelta(hours=int(lead_hour))
 
-        # 5. Statistical processing
-        msg.typeOfStatisticalProcessing = 0
-        msg.numberOfTimeRanges = 0
+        if ensemble_size is not None:
+            for attr_name, attr_value in (
+                ("perturbationNumber", 0),
+                ("numberOfForecastsInEnsemble", int(ensemble_size)),
+                ("numberOfMembersInEnsemble", int(ensemble_size)),
+                ("totalNumberOfEnsembleForecasts", int(ensemble_size)),
+            ):
+                try:
+                    setattr(msg, attr_name, attr_value)
+                except Exception:
+                    continue
 
         # 6. Adjust decimal scale factor to improve precision for select variables
         msg.binaryScaleFactor = 0
@@ -348,16 +423,88 @@ class Netcdf2Grib:
 
         return msg
 
+    def _resolve_probability_grib_mapping(self, var_name: str, base_var: str, operator: str) -> Tuple[int, int, int, int, Optional[float]]:
+        if base_var not in GRIB_PARAM_MAP:
+            raise ValueError(f"Unknown base variable for probability field {var_name}")
+        if base_var not in PROBABILITY_THRESHOLD_MAP:
+            raise ValueError(f"Unsupported probability field {base_var}")
+
+        prob_config = PROBABILITY_THRESHOLD_MAP[base_var]
+        expected_operator = prob_config["operator"]
+        if (operator in (">", "GT") and expected_operator != "gt") or (operator in ("<", "LT") and expected_operator != "lt"):
+            raise ValueError(f"Unsupported probability operator for {var_name}")
+
+        disc, _, _, default_surface, surface_value = GRIB_PARAM_MAP[base_var]
+        return disc, GRIB_PARAM_MAP[base_var][1], GRIB_PARAM_MAP[base_var][2], default_surface, surface_value
+
+    def _parse_probability_var_name(self, var_name: str) -> Optional[Tuple[str, str, float]]:
+        if "_PROB_" not in var_name:
+            return None
+
+        base_var, suffix = var_name.split("_PROB_", 1)
+        if not base_var or not suffix:
+            return None
+
+        operator = None
+        rest = suffix
+        for token in ("GT", "LT"):
+            if suffix.startswith(token):
+                operator = token
+                rest = suffix[len(token):]
+                break
+        if operator is None:
+            return None
+
+        if not rest:
+            return None
+
+        if rest.startswith("m"):
+            threshold = -float(rest[1:].replace("p", "."))
+        else:
+            threshold = float(rest.replace("p", "."))
+
+        return base_var, operator, threshold
+
+    def _get_grib_param_info(self, var_name: str, da: Optional[xr.DataArray] = None) -> Tuple[int, int, int, int, Optional[float]]:
+        if da is not None and "base_variable" in da.attrs and "probability_threshold" in da.attrs:
+            base_var = str(da.attrs["base_variable"])
+            operator = str(da.attrs.get("probability_operator", ">"))
+            return self._resolve_probability_grib_mapping(var_name, base_var, operator)
+
+        parsed = self._parse_probability_var_name(var_name)
+        if parsed is not None:
+            base_var, operator, threshold = parsed
+            if base_var in PROBABILITY_THRESHOLD_MAP:
+                if threshold not in PROBABILITY_THRESHOLD_MAP[base_var]["thresholds"]:
+                    # Thresholds are stored as floats. Allow a small tolerance to cover
+                    # representation differences like 12.7 vs 12.700000762939453.
+                    threshold_matches = any(abs(float(th) - float(threshold)) < 1e-6 for th in PROBABILITY_THRESHOLD_MAP[base_var]["thresholds"])
+                    if not threshold_matches:
+                        raise ValueError(f"Unsupported probability threshold {threshold} for {base_var}")
+                return self._resolve_probability_grib_mapping(var_name, base_var, operator)
+
+        if var_name in GRIB_PARAM_MAP:
+            return GRIB_PARAM_MAP[var_name]
+
+        raise ValueError(f"Unknown variable {var_name} not in GRIB_PARAM_MAP")
+
     def _get_surface_type_and_value(self, var_name: str, ds: xr.Dataset, da: xr.DataArray) -> Tuple[int, Optional[float]]:
-        if var_name not in GRIB_PARAM_MAP:
-            raise ValueError(f"Unknown variable {var_name} not in GRIB_PARAM_MAP")
-        _, _, _, surface_type, surface_value = GRIB_PARAM_MAP[var_name]
+        _, _, _, surface_type, surface_value = self._get_grib_param_info(var_name, da)
         return surface_type, surface_value
+
+    def _get_ensemble_size(self, ds: xr.Dataset, da: xr.DataArray) -> Optional[int]:
+        ensemble_size = da.attrs.get("ensemble_size", ds.attrs.get("ensemble_size"))
+        if ensemble_size is None:
+            return None
+        try:
+            return int(ensemble_size)
+        except (TypeError, ValueError):
+            return None
 
     def save_grib2(self, forecast_starttime: datetime, ds_hour: xr.Dataset, output_path: str) -> None:
         """Write a single-hour GRIB2 file from an xarray.Dataset using grib2io.
 
-        ds_hour is expected to have dims (time=1, lead_time=1, [level], y, x) and contain
+        ds_hour is expected to have dims (lead_time=1, time=1, [level], y, x) and contain
         both pressure-level and surface variables.
         """
         # Extract lead hour
@@ -368,12 +515,10 @@ class Netcdf2Grib:
 
         outfile = output_path
 
-        # Remove existing file if present
-        if os.path.isfile(outfile):
-            os.remove(outfile)
-
-        # Open GRIB2 file for writing
-        g2 = grib2io.open(outfile, mode="w")
+        # Prepare all messages outside the lock (parallel-safe operations)
+        # This includes dataset iteration, numpy operations, and message building
+        messages_to_write = []
+        current_var_name = None
 
         try:
             # Ensure y,x dims exist (rename from latitude/longitude if needed)
@@ -386,12 +531,22 @@ class Netcdf2Grib:
 
             # Loop over variables in sorted order for stable output
             for var_name in sorted(ds_loc.data_vars):
+                current_var_name = var_name
                 da = ds_loc[var_name]
-                if var_name not in GRIB_PARAM_MAP:
+                try:
+                    self._get_grib_param_info(var_name, da)
+                except ValueError:
                     logger.debug(f"Skipping unknown variable {var_name}")
                     continue
 
                 surface_type, surface_value = self._get_surface_type_and_value(var_name, ds_loc, da)
+                ensemble_size = self._get_ensemble_size(ds_loc, da)
+                probability_threshold = da.attrs.get("probability_threshold")
+                probability_operator = str(da.attrs.get("probability_operator", ">"))
+                base_variable = da.attrs.get("base_variable")
+                accumulation_hours = da.attrs.get("accumulation_hours")
+                if accumulation_hours is not None:
+                    accumulation_hours = int(accumulation_hours)
 
                 # Pressure-level variables
                 if "level" in da.coords:
@@ -400,8 +555,20 @@ class Netcdf2Grib:
                         plevel = float(level)
                         if plevel < 2000:  # assume provided in hPa
                             plevel *= 100.0
-                        msg = self._build_message(var_name, forecast_starttime, lead, surface_type=100, surface_value=plevel)
-                        # Expect data shape (time=1, lead_time=1, level=1, y, x) or (lead_time=1, level=1, y, x)
+                        msg = self._build_message(
+                            var_name,
+                            forecast_starttime,
+                            lead,
+                            surface_type=100,
+                            surface_value=plevel,
+                            ensemble_size=ensemble_size,
+                            probability_threshold=probability_threshold,
+                            probability_operator=probability_operator,
+                            base_variable=base_variable,
+                            accumulation_hours=accumulation_hours,
+                        )
+                        # Expect data shape (lead_time=1, time=1, level=1, y, x) or (lead_time=1, level=1, y, x)
+                        # Squeeze removes singleton dimensions regardless of order
                         vals = np.squeeze(da.sel(level=level).values)
                         # Slice out time/lead if present
                         if vals.ndim == 4:
@@ -411,10 +578,20 @@ class Netcdf2Grib:
                         else:
                             vals2d = vals
                         msg.data = np.asarray(vals2d)
-                        msg.pack()
-                        g2.write(msg)
+                        messages_to_write.append(msg)
                 else:
-                    msg = self._build_message(var_name, forecast_starttime, lead, surface_type=surface_type, surface_value=surface_value)
+                    msg = self._build_message(
+                        var_name,
+                        forecast_starttime,
+                        lead,
+                        surface_type=surface_type,
+                        surface_value=surface_value,
+                        ensemble_size=ensemble_size,
+                        probability_threshold=probability_threshold,
+                        probability_operator=probability_operator,
+                        base_variable=base_variable,
+                        accumulation_hours=accumulation_hours,
+                    )
                     vals = np.squeeze(da.values)
                     if vals.ndim == 3:
                         vals2d = vals[0, 0, :, :]
@@ -423,12 +600,34 @@ class Netcdf2Grib:
                     else:
                         vals2d = np.squeeze(vals)
                     msg.data = np.asarray(vals2d)
-                    msg.pack()
-                    g2.write(msg)
+                    messages_to_write.append(msg)
         except Exception as e:
-            logger.warning("Error writing GRIB messages: %s", e)
+            raise RuntimeError(
+                f"Error preparing GRIB message for {current_var_name} "
+                f"({type(e).__name__}): {e!r}"
+            ) from e
 
-        g2.close()
+        # Now serialize the grib2io operations (g2c library may not be thread-safe)
+        with self._grib2io_lock:
+            # Remove existing file if present
+            if os.path.isfile(outfile):
+                os.remove(outfile)
+
+            # Open GRIB2 file for writing
+            g2 = grib2io.open(outfile, mode="w")
+
+            try:
+                # Write all prepared messages
+                for msg in messages_to_write:
+                    msg.pack()  # g2c packing may use global state
+                    g2.write(msg)
+            except Exception:
+                g2.close()
+                if os.path.isfile(outfile):
+                    os.remove(outfile)
+                raise
+            else:
+                g2.close()
 
         # Optionally create an index via wgrib2 if available
         try:
