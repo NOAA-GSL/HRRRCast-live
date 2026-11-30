@@ -16,7 +16,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 
@@ -35,8 +35,7 @@ except ImportError as e:
 
 from diffusion_params import (
     NUM_DIFFUSION_STEPS,
-    NUM_INFERENCE_STEPS,
-    INFERENCE_STEPS,
+    compute_inference_steps,
     compute_epsilon,
     ddpm,
     ddim,
@@ -46,6 +45,13 @@ from diffusion_params import (
 from transform import (
     inverse_log_transform_array,
     inverse_neg_log_transform_array,
+)
+from score_based_da import (
+    compute_sda_posterior_guidance,
+    build_observation_operator,
+    create_pseudo_station_locations,
+    load_and_merge_real_observations_with_uncertainties,
+    compute_observation_density_factors,
 )
 import utils
 from utils import setup_logging
@@ -137,13 +143,11 @@ class PreprocessedDataLoader:
 class ForecastModel:
     """Handles model loading and inference."""
 
-    def __init__(self, model_path: str):
-        self.model_path = model_path
+    def __init__(self):
         self.model = None
-        self._setup_tf_environment()
-        self._load_model()
 
-    def _setup_tf_environment(self) -> None:
+    @staticmethod
+    def setup_tf_environment() -> None:
         """ 
         Set up the TensorFlow environment for optimal performance.
         """
@@ -166,15 +170,19 @@ class ForecastModel:
         # set JIT compilation of graphs
         tf.config.optimizer.set_jit(True)
     
-    def _load_model(self):
-        """Load the TensorFlow model."""
-        if not os.path.exists(self.model_path):
-            raise FileNotFoundError(f"Model file not found: {self.model_path}")
+    def load_model(self, model_path: str):
+        """Load the TensorFlow model.
+        
+        Args:
+            model_path: Path to the model file to load
+        """
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"Model file not found: {model_path}")
         
         try:
-            logger.info(f"Loading model from {self.model_path}")
+            logger.info(f"Loading model from {model_path}")
             self.model = tf.keras.models.load_model(
-                self.model_path, 
+                model_path, 
                 safe_mode=False, 
                 compile=False
             )
@@ -182,6 +190,20 @@ class ForecastModel:
         except Exception as e:
             logger.error(f"Error loading model: {e}")
             raise
+    
+    def unload_model(self):
+        """Unload the current model and free memory."""
+        if self.model is not None:
+            logger.info("Unloading model")
+            del self.model
+            self.model = None
+            # Force garbage collection to free GPU memory
+            import gc
+            gc.collect()
+            tf.keras.backend.clear_session()
+            logger.info("Model unloaded successfully")
+        else:
+            logger.warning("No model to unload")
     
     def predict(self, input_data: np.ndarray) -> np.ndarray:
         """Make prediction using the loaded model."""
@@ -225,6 +247,8 @@ class WeatherForecaster:
         self.pmm_alpha = pmm_alpha
         self.diffusion_sampler = diffusion_sampler
         self.noise_rho = noise_rho
+
+        self.inference_steps = None
 
         # log-transform variables list
         self.LOG_TRANSFORM_VARS = [
@@ -305,6 +329,21 @@ class WeatherForecaster:
         }
 
         logger.info("Member anchors initialized; noise will be generated on-the-fly during inference")
+
+
+    def _compute_inference_steps(self, args, is_da: bool) -> None:
+        num_inference_steps = (
+            args.da_inference_steps if is_da else args.forecast_inference_steps
+        )
+        self.inference_steps = tf.constant(
+            compute_inference_steps(num_inference_steps),
+            dtype=tf.int32,
+        )
+        logging.info(
+            "Using %d diffusion inference steps for %s",
+            num_inference_steps,
+            "data assimilation" if is_da else "forecasting",
+        )
 
 
     def _init_channel_stats(self, ds_norm: xr.Dataset):
@@ -439,6 +478,7 @@ class WeatherForecaster:
         except Exception as e:
             logger.error(f"Error in denormalization: {e}")
             raise
+
 
     def _apply_inverse_transforms(self, ds: xr.Dataset) -> xr.Dataset:
         """Apply inverse transforms to variables stored in log/signed-log space.
@@ -779,32 +819,33 @@ class WeatherForecaster:
                 return x_0_pred, eps
 
             # iterate over diffusion steps
+            n_steps = tf.shape(self.inference_steps)[0]
             prev_x0 = None
             prev_h = None
-            for t_ in range(NUM_INFERENCE_STEPS):
-                ti = NUM_INFERENCE_STEPS - 1 - t_
-                t = INFERENCE_STEPS[ti]
+            for t_ in tf.range(n_steps):
+                ti = n_steps - 1 - t_
 
                 # compute predicted noise epsilon at this step
+                t = tf.gather(self.inference_steps, ti)
                 x0_t, epsilon_t = predict_x0_and_epsilon(X, Xn, t)
 
                 # Choose diffusion sampler
                 if ti == 0:
                     Xn = x0_t
                 else:
+                    tm1 = tf.gather(self.inference_steps, ti - 1)
                     if self.diffusion_sampler == "ddim-heun":
-                        x_tm1_pred = ddim(Xn, epsilon_t, ti, seed=members, eta=0.0)
+                        x_tm1_pred = ddim(Xn, epsilon_t, t, tm1, seed=members, eta=0.0)
 
-                        tm1 = tf.gather(list(INFERENCE_STEPS), ti - 1)
                         _, epsilon_tm1 = predict_x0_and_epsilon(X, x_tm1_pred, tm1)
 
-                        Xn = ddim_heun(Xn, epsilon_t, epsilon_tm1, ti, seed=members, eta=0.0)
+                        Xn = ddim_heun(Xn, epsilon_t, epsilon_tm1, t, tm1, seed=members, eta=0.0)
                     elif self.diffusion_sampler == "dpmpp-2m":
-                        Xn, prev_x0, prev_h = dpmpp_2m(Xn, x0_t, ti, prev_x0=prev_x0, prev_h=prev_h)
+                        Xn, prev_x0, prev_h = dpmpp_2m(Xn, x0_t, t, tm1, prev_x0=prev_x0, prev_h=prev_h)
                     elif self.diffusion_sampler == "ddim":
-                        Xn = ddim(Xn, epsilon_t, ti, seed=members, eta=0.0)
+                        Xn = ddim(Xn, epsilon_t, t, tm1, seed=members, eta=0.0)
                     else:
-                        Xn = ddpm(Xn, epsilon_t, ti, seed=members)
+                        Xn = ddpm(Xn, epsilon_t, t, tm1, seed=members)
 
             return Xn
         else:
@@ -821,6 +862,118 @@ class WeatherForecaster:
             )
             y = model.predict(X)
             return y
+
+    def predict_sda(
+        self,
+        model: ForecastModel,
+        X: tf.Tensor,
+        x_b: tf.Tensor,
+        H: Callable | None,
+        H_adjoint: Callable | None,
+        y_obs: list[tf.Tensor] | tuple[tf.Tensor, ...] | None,
+        sda_guidance_params: Dict[str, object],
+        member: int = 0,
+    ) -> tf.Tensor:
+        """
+        Perform diffusion-based prediction with data assimilation guidance.
+        Args:
+            model: Diffusion model used for prediction.
+            X: Input tensor including date encoding.
+            x_b: Normalized background forecast state.
+            H: Observation operator.
+            H_adjoint: Adjoint of the observation operator.
+            y_obs: Ground truth observations.
+            sda_guidance_params: Observation and background guidance parameters.
+            member (int): Ensemble member seed.
+        Returns:
+            tf.Tensor: Predicted outputs for the batch.
+        """
+        num_output_channels = self.predicted_channels
+        nlat, nlon = self.input_shape[1], self.input_shape[2] 
+        nlat_sda, nlon_sda = tf.shape(X)[1], tf.shape(X)[2]
+        input_shape = [self.batch_size, nlat_sda, nlon_sda, num_output_channels]
+
+        # Generate initial noise for the member
+        Xn = tf.random.normal(input_shape, dtype=tf.float32, seed=member)
+
+        def build_diffusion_input(
+            X_in: tf.Tensor,
+            X_noisy: tf.Tensor,
+            step_t: tf.Tensor,
+        ) -> tf.Tensor:
+            step_encoding = tf.fill(
+                tf.concat([input_shape[:-1], [1]], axis=0),
+                tf.cast(step_t / NUM_DIFFUSION_STEPS, tf.float32),
+            )
+            X_out = tf.concat(
+                [
+                    X_noisy,
+                    X_in,
+                    step_encoding,
+                ],
+                axis=-1, 
+            )
+            return X_out
+
+        def predict_x0_and_epsilon(
+            X_in: tf.Tensor,
+            X_noisy: tf.Tensor,
+            step_t: tf.Tensor,
+        ) -> tuple[tf.Tensor, tf.Tensor]:
+            def denoise_fn(noisy_state: tf.Tensor) -> tf.Tensor:
+                X_model = build_diffusion_input(
+                    X_in, noisy_state, step_t
+                )
+                return model.predict(X_model)
+            # Apply SDA guidance
+            x_0_pred, _ = compute_sda_posterior_guidance(
+                x_t=X_noisy,
+                denoise_fn=denoise_fn,
+                y_obs=y_obs,
+                H=H,
+                H_adjoint=H_adjoint,
+                t=step_t,
+                x_b=x_b,
+                **sda_guidance_params,
+            )
+
+            eps = compute_epsilon(X_noisy, x_0_pred, step_t)
+            return x_0_pred, eps
+
+        # iterate over diffusion steps
+        n_steps = tf.shape(self.inference_steps)[0]
+        prev_x0 = None
+        prev_h = None
+        for t_ in tf.range(n_steps):
+            ti = n_steps - 1 - t_
+
+            # compute predicted noise epsilon at this step
+            t = tf.gather(self.inference_steps, ti)
+            x0_t, epsilon_t = predict_x0_and_epsilon(X, Xn, t)
+
+            # Choose diffusion sampler
+            if ti == 0:
+                Xn = x0_t
+            else:
+                tm1 = tf.gather(self.inference_steps, ti - 1)
+
+                if self.diffusion_sampler == "ddim-heun":
+                    x_tm1_pred = ddim(Xn, epsilon_t, t, tm1, seed=member, eta=0.0)
+                    _, epsilon_tm1 = predict_x0_and_epsilon(X, x_tm1_pred, tm1)
+
+                    Xn = ddim_heun(Xn, epsilon_t, epsilon_tm1, t, tm1, seed=member, eta=0.0)
+                elif self.diffusion_sampler == "dpmpp-2m":
+                    Xn, prev_x0, prev_h = dpmpp_2m(Xn, x0_t, t, tm1, prev_x0=prev_x0, prev_h=prev_h)
+                elif self.diffusion_sampler == "ddim":
+                    Xn = ddim(Xn, epsilon_t, t, tm1, seed=member, eta=0.0)
+                else:
+                    Xn = ddpm(Xn, epsilon_t, t, tm1, seed=member)
+
+        # Upsample from SDA
+        if nlat_sda != nlat or nlon_sda != nlon:
+            Xn = tf.image.resize(Xn, size=[nlat, nlon], method='bilinear')
+
+        return Xn
 
     def autoregressive_rollout(self, initial_input: np.ndarray, forcing_input: np.ndarray, model: ForecastModel, 
                              target_hour: int,
@@ -1104,12 +1257,8 @@ class WeatherForecaster:
 
         return ds
     
-    def run_forecast(self, model: ForecastModel, lead_hours: int, model_input: np.ndarray, output_dir: str = "./"):
-        """Run the forecasting pipeline with per-hour streaming outputs. Requires precomputed model_input.
-
-        This function now avoids building a single multi-hour xarray Dataset and avoids bulk NetCDF/GRIB2 writes.
-        Instead, per-hour NetCDF/GRIB2 files are written during the autoregressive rollout.
-        """
+    def run_forecast(self, model: ForecastModel, lead_hours: int, model_input: np.ndarray, args, output_dir: str = "./"):
+        """Run forecasts"""
         try:
             init_datetime = self.data_loader_hrrr.get_init_datetime()
 
@@ -1118,6 +1267,7 @@ class WeatherForecaster:
             logger.info(self.metadata)
 
             # Run autoregressive forecast and write per-hour outputs to disk
+            self._compute_inference_steps(args, is_da=False)
             self.autoregressive_rollout(
                 model_input,
                 self.data_loader_gfs.get_model_input(),
@@ -1131,12 +1281,264 @@ class WeatherForecaster:
             logger.error(f"Forecast failed: {e}")
             raise
 
-def run_weather_forecast(forecaster: WeatherForecaster, model: ForecastModel, lead_hours: int, model_input: np.ndarray, output_dir: str):
+    def run_data_assimilation(self, model: ForecastModel, model_input: np.ndarray, args):
+        """Run data assimilation."""
+        try:
+            nlat, nlon = self.input_shape[1], self.input_shape[2]
+            nlat_sda, nlon_sda = 530, 900
+
+            # turn off jit
+            tf.config.optimizer.set_jit(False)
+
+            # Construct date encoding tensor
+            init_datetime = self.data_loader_hrrr.get_init_datetime()
+            date_encoding = self.date_encoding_tensor(init_datetime, 0)
+
+            # Downsample static channels and concatenate with date encoding
+            start = 2 * self.predicted_channels + self.gfs_channels
+            static_tensor = tf.convert_to_tensor(
+                model_input[:, :, :, start:start + self.static_channels], dtype=tf.float32)
+            X_static = tf.concat([static_tensor, date_encoding], axis=-1)
+            if nlat_sda != nlat or nlon_sda != nlon:
+                X_static = tf.image.resize(X_static, size=[nlat_sda, nlon_sda], method='bilinear')
+
+            # Extract the normalized background forecast state from model_input
+            # and downsample it to the SDA grid.
+            x_b = tf.convert_to_tensor(
+                model_input[:, :, :, :self.predicted_channels], dtype=tf.float32)
+            if nlat_sda != nlat or nlon_sda != nlon:
+                x_b = tf.image.resize(x_b, size=[nlat_sda, nlon_sda], method='bilinear')
+
+            # clip input to range
+            x_b = tf.clip_by_value(
+                x_b,
+                self.channel_mins[:x_b.shape[-1]],
+                self.channel_maxs[:x_b.shape[-1]]
+            )
+
+            # Construct the default set of station and observation files for this initialization time.
+            init_datetime, init_year, init_month, init_day, init_hh = utils.validate_datetime(args.inittime)
+            date_str = f"{init_year}{init_month}{init_day}/{init_hh}"
+            default_observation_specs = [
+                ("prepbufr_adpsfc", 0.08),  # Reliable surface data with representativeness error
+                ("prepbufr_adpupa", 0.05),  # High-confidence conventional upper-air soundings
+                ("prepbufr_aircar", 0.07),  # Generally high-quality automated aircraft reports
+                ("prepbufr_aircft", 0.10),  # Mixed aircraft data with time and location uncertainty
+                ("prepbufr_ascatw", 0.18),  # Scatterometer winds affected by rain and surface mismatch
+                ("prepbufr_gpsipw", 0.10),  # Good integrated moisture, but indirect vertical information
+                ("prepbufr_msonet", 0.15),  # Heterogeneous networks and surface representativeness error
+                ("prepbufr_proflr", 0.15),  # Wind profiler height and weather-contamination errors
+                ("prepbufr_rassda", 0.18),  # Retrieved virtual temperature with vertical mismatch
+                ("prepbufr_satwnd", 0.20),  # Satellite wind retrieval and height-assignment uncertainty
+                ("prepbufr_sfcshp", 0.12),  # Reliable marine data with sparse spatial sampling
+                ("prepbufr_vadwnd", 0.15),  # Radar-derived winds with volume-sampling effects
+                ("mrms", 0.10),  # High-quality reflectivity with grid and neighborhood mismatch
+            ]
+            default_station_files = [
+                f"{station_file}_locs.npz" for station_file, _ in default_observation_specs
+            ]
+            default_obs_files = [
+                f"{station_file}_obs.npz" for station_file, _ in default_observation_specs
+            ]
+            default_observation_uncertainties = [
+                variance for _, variance in default_observation_specs
+            ]
+
+            station_files = [
+                os.path.join(args.base_dir, date_str, path) for path in default_station_files
+            ]
+            obs_files = [
+                os.path.join(args.base_dir, date_str, path) for path in default_obs_files
+            ]
+            observation_type_uncertainties = default_observation_uncertainties
+            missing_obs_files = [
+                path for path in station_files + obs_files if not os.path.exists(path)
+            ]
+            has_obs = not missing_obs_files
+
+            # Load and merge station locations and observation data, or create pseudo-observations 
+            # if no real data is available.
+            if has_obs:
+                logger.info(f"Loading and merging station locations from {station_files}")
+                logger.info(f"Loading and merging observation data from {obs_files}")
+                (
+                    station_groups,
+                    station_locations_per_var,
+                    observation_data,
+                    observation_variances_per_var,
+                ) = load_and_merge_real_observations_with_uncertainties(
+                    station_files,
+                    obs_files,
+                    observation_type_uncertainties,
+                )
+
+                # clip observations to valid range
+                y_obs = [
+                    np.clip(
+                        observation_data[variable_index],
+                        self.channel_mins[variable_index],
+                        self.channel_maxs[variable_index],
+                    )
+                    for variable_index in sorted(observation_data)
+                ]
+            else:
+                logger.warning(f"Using pseudo-observations.")
+                if True:
+                    station_groups, station_locations_per_var = create_pseudo_station_locations(
+                        lat_size=nlat_sda,
+                        lon_size=nlon_sda,
+                        subsampling_factor=args.subsampling_factor,
+                        layout=args.station_layout,
+                        operator_type=args.obs_operator,
+                        random_seed=args.obs_random_seed,
+                        num_variables=self.predicted_channels,
+                        level_size=len(self.metadata['levels']) + 1,
+                        num_3d_fields=len(self.metadata['pl_vars']),
+                        num_2d_fields=len(self.metadata['sfc_vars']),
+                    )
+                else:
+                    y_obs, station_groups, station_locations_per_var = None, {}, {}
+
+            # Build observation operator and its adjoint for SDA guidance
+            H, H_adjoint = build_observation_operator(
+                args=args,
+                station_groups=station_groups,
+                station_locations_per_var=station_locations_per_var,
+                lat_size=nlat_sda,
+                lon_size=nlon_sda,
+                num_variables=self.predicted_channels,
+                level_size=len(self.metadata['levels']) + 1,
+                num_3d_fields=len(self.metadata['pl_vars']),
+                num_2d_fields=len(self.metadata['sfc_vars']),
+            )
+
+            # Compute pseudo observations
+            if not has_obs and H is not None:
+                y_obs = H(x_b)
+                x_b = None
+
+            # Use merged, source-specific variances for real observations.
+            R_obs = (
+                [
+                    tf.convert_to_tensor(
+                        observation_variances_per_var[variable_index],
+                        dtype=tf.float32,
+                    )
+                    for variable_index in sorted(observation_data)
+                ]
+                if has_obs
+                else 0.1
+            )
+
+            # Reduce observation guidance in areas where observation stencils overlap.
+            guidance_scale = 1.0
+            if H is not None and H_adjoint is not None:
+                observation_density = compute_observation_density_factors(
+                    H, H_adjoint
+                )
+                base_guidance_scales = [
+                    tf.cast(guidance_scale, tf.float32)
+                ] * len(observation_density)
+                guidance_scale = [
+                    scale / density
+                    for scale, density in zip(
+                        base_guidance_scales, observation_density
+                    )
+                ]
+
+            # Increase background guidance smoothly as effective observation
+            # counts decrease. Summing the inverse-density station scales
+            # discounts observations whose operator stencils overlap.
+            effective_observation_counts = np.zeros(
+                self.predicted_channels, dtype=np.float32
+            )
+            if H is not None and H_adjoint is not None:
+                for variable_index, station_scales in zip(
+                    H.metadata.selected_variables, guidance_scale
+                ):
+                    effective_observation_counts[int(variable_index)] = float(
+                        tf.reduce_sum(station_scales).numpy()
+                    )
+
+            positive_effective_counts = effective_observation_counts[
+                effective_observation_counts > 0.0
+            ]
+            reference_observation_count = (
+                float(np.median(positive_effective_counts))
+                if positive_effective_counts.size
+                else 1.0
+            )
+            minimum_background_scale = 1.0
+            maximum_background_scale = 2.5
+            background_guidance_scale = (
+                minimum_background_scale
+                + (maximum_background_scale - minimum_background_scale)
+                * reference_observation_count
+                / (effective_observation_counts + reference_observation_count)
+            ).astype(np.float32)
+            background_guidance_scale = tf.convert_to_tensor(
+                background_guidance_scale, dtype=tf.float32
+            )
+            logger.info(
+                "Background guidance uses density-adjusted observation counts "
+                "with reference count %.1f and scale range %.3f-%.3f.",
+                reference_observation_count,
+                float(tf.reduce_min(background_guidance_scale).numpy()),
+                float(tf.reduce_max(background_guidance_scale).numpy()),
+            )
+
+            # Set guidance parameters
+            sda_guidance_params: Dict[str, object] = {
+                # observation guidance parameters
+                "R_obs": R_obs,
+                "gamma": 0.01,
+                "guidance_scale": guidance_scale,
+                # background guidance parameters
+                "R_bck": 0.3,
+                "background_gamma": 0.03,
+                "background_guidance_scale": background_guidance_scale,
+            }
+
+            # Call SDA model and then change the model_input to the SDA output
+            self._compute_inference_steps(args, is_da=True)
+
+            logger.info("Running data assimilation using SDA model...")
+            y_analyses = self.predict_sda(
+                model, X_static, x_b=x_b,
+                H=H, H_adjoint=H_adjoint,
+                y_obs=y_obs, sda_guidance_params=sda_guidance_params, member=0
+            )
+            y_analyses = tf.clip_by_value(
+                y_analyses,
+                self.channel_mins[:y_analyses.shape[-1]],
+                self.channel_maxs[:y_analyses.shape[-1]]
+            )
+            logger.info("Data assimilation completed, updating model input with SDA analyses...")
+            model_input[:, :, :, :self.predicted_channels] = y_analyses.numpy()
+
+            logger.info("Data assimilation completed successfully")
+
+            # turn jit back on
+            tf.config.optimizer.set_jit(True)
+
+        except Exception as e:
+            logger.error(f"Data assimilation failed : {e}")
+            raise
+
+def run_weather_forecast(forecaster: WeatherForecaster, model: ForecastModel, lead_hours: int, model_input: np.ndarray, args, output_dir: str):
     """Run forecast for a single member. Requires precomputed model_input."""
     try:
-        forecaster.run_forecast(model, lead_hours, model_input, output_dir)
+        forecaster.run_forecast(model, lead_hours, model_input, args, output_dir)
     except Exception as e:
         logger.error(f"Forecast failed : {e}")
+        raise
+
+def run_data_assimilation(forecaster: WeatherForecaster, model: ForecastModel, model_input: np.ndarray, args):
+    """Run data assimilation."""
+    try:
+        forecaster.run_data_assimilation(model, model_input, args)
+    except Exception as e:
+        logger.error(f"Data assimilation failed : {e}")
         raise
 
 
@@ -1147,6 +1549,7 @@ def parse_arguments():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     
+    # Arguments for forecast model
     parser.add_argument("model_path", help="Path to the trained model")
     parser.add_argument('inittime', help='Forecast initialization time in format YYYY-MM-DDTHH (e.g., "2024-05-06T23")')
     parser.add_argument("lead_hours", type=int, help="Lead time in hours")
@@ -1154,6 +1557,7 @@ def parse_arguments():
     parser.add_argument("--members", nargs='+', required=True, help="List of ensemble member IDs (e.g., 0 1 2 or 0,1,2)")
     parser.add_argument("--batch_size", type=int, default=1, help="Batch size for model inference")
     parser.add_argument("--no_diffusion", default=False, action="store_true", help="Turn off diffusion")
+    parser.add_argument("--sda_model_path", default=None, help="Optional path to Score-based DA model for data assimilation")
     parser.add_argument("--base_dir", default="./", help="Base directory for input preprocessed files")
     parser.add_argument("--output_dir", default="./", help="Output directory for forecast files")
     parser.add_argument("--log_level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -1162,7 +1566,30 @@ def parse_arguments():
                         help="Nudge factor toward PMM mean for member outputs (0..1)")
     parser.add_argument("--noise_rho", type=float, default=0.9,
                         help="Noise blend/correlation parameter (0..1)")
-    
+    parser.add_argument("--no_nudging", default=False, action="store_true",
+                        help="Disable nudging (member perturbation toward consensus)")
+    parser.add_argument("--forecast_inference_steps", dest="forecast_inference_steps", required=False, type=int, default=25,
+                        help="Number of diffusion inference steps for forecasts (default: 25).")
+
+    # Add arguments for observation operator and station layout
+    parser.add_argument("--obs_operator", dest="obs_operator", type=str, choices=["index", "interp", "neighborhood"], default="neighborhood",
+                        help="Observation operator type for SDA guidance.")
+    parser.add_argument("--station_layout", dest="station_layout", type=str, choices=["uniform", "random"], default="uniform",
+                        help="Station layout strategy used to build observation locations.")
+    parser.add_argument("--subsampling_factor", dest="subsampling_factor", type=int, default=8,
+                        help="Subsampling factor controlling station density.")
+    parser.add_argument("--obs_random_seed", dest="obs_random_seed", type=int, default=42,
+                        help="Random seed used when station-layout=random.")
+    parser.add_argument("--interp_order", dest="interp_order", type=int, default=1,
+                        help="Interpolation order for interp operator: 1=bilinear, 2=biquadratic, 3=bicubic.")
+    parser.add_argument("--neighborhood_window_size", dest="neighborhood_window_size", type=int, default=None,
+                        help="Neighborhood window size (odd integer). If unset, derived from subsampling factor.")
+    parser.add_argument("--neighborhood_kernel", dest="neighborhood_kernel", type=str, choices=["uniform", "gaussian"], default="uniform",
+                        help="Neighborhood kernel type.")
+    parser.add_argument("--neighborhood_sigma", dest="neighborhood_sigma", type=float, default=None,
+                        help="Gaussian sigma for neighborhood kernel; ignored for uniform kernel.")
+    parser.add_argument("--da_inference_steps", dest="da_inference_steps", required=False, type=int, default=100,
+                    help="Number of diffusion inference steps for data assimilation (default: 100).")
     return parser.parse_args()
 
 
@@ -1197,12 +1624,12 @@ def main():
         gfs_preprocessed_file = f"{args.base_dir}/{date_str}/gfs_{filedate_str}.npz"
         data_loader_hrrr = PreprocessedDataLoader(hrrr_preprocessed_file)
         data_loader_gfs = PreprocessedDataLoader(gfs_preprocessed_file)
-        model = ForecastModel(args.model_path)
 
         # Precompute model_input ONCE
         model_input_hrrr = data_loader_hrrr.get_model_input()
         model_input_gfs = data_loader_gfs.get_model_input()
 
+        # Compute channel counts for input tensor construction
         pl_vars = data_loader_hrrr.metadata["pl_vars"]
         sfc_vars = data_loader_hrrr.metadata["sfc_vars"]
         levels = data_loader_hrrr.metadata["levels"]
@@ -1210,6 +1637,10 @@ def main():
         gfs_channels = model_input_gfs.shape[-1]
         static_channels = max(model_input_hrrr.shape[-1] - predicted_channels, 0)
 
+        # Setup TensorFlow environment
+        ForecastModel.setup_tf_environment()
+
+        # Construct additional channels for date, lead time, and step
         nlat = model_input_hrrr.shape[1]
         nlon = model_input_hrrr.shape[2]
         date_channel = np.ones((1, nlat, nlon, 7), dtype=model_input_hrrr.dtype)
@@ -1243,6 +1674,7 @@ def main():
                 axis=-1
             )
         
+        # Create WeatherForecaster instance with preloaded data and model
         forecaster = WeatherForecaster(data_loader_hrrr, data_loader_gfs,
                                         args.num_members, members,
                                         args.batch_size, not args.no_diffusion,
@@ -1252,9 +1684,33 @@ def main():
                                         static_channels=static_channels,
                                         pmm_alpha=args.pmm_alpha,
                                         noise_rho=args.noise_rho)
-        run_weather_forecast(
-            forecaster, model, args.lead_hours, model_input, args.output_dir
-        )
+        
+        # Run data assimilation
+        if args.sda_model_path:
+            sda_model = ForecastModel()
+            sda_model.load_model(args.sda_model_path)
+
+            run_data_assimilation(
+                forecaster, sda_model, model_input, args
+            )
+
+            sda_model.unload_model()
+        else:
+            logger.info("Skipping DA.")
+
+        # Run forecast with the main model
+        if True:
+            model = ForecastModel()
+            model.load_model(args.model_path)
+
+            run_weather_forecast(
+                forecaster, model, args.lead_hours, model_input, args, args.output_dir
+            )
+
+            model.unload_model()
+        else:
+            logger.info("Skipping forecast.")
+
         logger.info(f"All forecasts complete.")
         
     except Exception as e:
