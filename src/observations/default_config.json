@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "source_id": "goes_abi",
+      "source_type": "goes_abi",
+      "representation": "dense",
+      "enabled": true,
+      "required": false,
+      "default_variance": 0.2,
+      "assimilation_window": {
+        "before_minutes": 15,
+        "after_minutes": 15
+      },
+      "options": {
+        "bands": [7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        "normalization_variables": ["CMI_C07", "CMI_C08", "CMI_C09", "CMI_C10", "CMI_C11", "CMI_C12", "CMI_C13", "CMI_C14", "CMI_C15", "CMI_C16"],
+        "state_channel_indices": [74, 75, 76, 77, 78, 79, 80, 81, 82, 83],
+        "product": "ABI-L2-MCMIPC",
+        "sector": "east",
+        "selection": "nearest",
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "regrid_method": "bilinear",
+        "grid_id": "hrrr-conus"
+      }
+    },
+    {
+      "source_id": "prepbufr_adpsfc",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.08,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_adpsfc_locs.npz", "values_file": "prepbufr_adpsfc_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_adpupa",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.05,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_adpupa_locs.npz", "values_file": "prepbufr_adpupa_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_aircar",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.07,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_aircar_locs.npz", "values_file": "prepbufr_aircar_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_aircft",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.1,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_aircft_locs.npz", "values_file": "prepbufr_aircft_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_ascatw",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.18,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_ascatw_locs.npz", "values_file": "prepbufr_ascatw_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_gpsipw",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.1,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_gpsipw_locs.npz", "values_file": "prepbufr_gpsipw_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_msonet",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.15,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_msonet_locs.npz", "values_file": "prepbufr_msonet_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_proflr",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.15,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_proflr_locs.npz", "values_file": "prepbufr_proflr_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_rassda",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.18,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_rassda_locs.npz", "values_file": "prepbufr_rassda_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_satwnd",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.2,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_satwnd_locs.npz", "values_file": "prepbufr_satwnd_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_sfcshp",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.12,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_sfcshp_locs.npz", "values_file": "prepbufr_sfcshp_obs.npz"}
+    },
+    {
+      "source_id": "prepbufr_vadwnd",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.15,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "prepbufr_vadwnd_locs.npz", "values_file": "prepbufr_vadwnd_obs.npz"}
+    },
+    {
+      "source_id": "mrms",
+      "source_type": "legacy_npz",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": 0.1,
+      "assimilation_window": {"before_minutes": 0, "after_minutes": 0},
+      "options": {"locations_file": "mrms_locs.npz", "values_file": "mrms_obs.npz"}
+    }
+  ]
+}

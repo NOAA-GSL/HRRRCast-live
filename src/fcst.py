@@ -53,6 +53,12 @@ from score_based_da import (
     load_and_merge_real_observations_with_uncertainties,
     compute_observation_density_factors,
 )
+from observations import (
+    DEFAULT_OBSERVATION_CONFIG,
+    DenseObservationSet,
+    ObservationKind,
+    ObservationPipelineConfig,
+)
 import utils
 from utils import setup_logging
 from diagnostics import compute_diagnostics
@@ -867,8 +873,9 @@ class WeatherForecaster:
         self,
         model: ForecastModel,
         X: tf.Tensor,
-        x_b: tf.Tensor,
+        x_b: tf.Tensor | None,
         x_g: tf.Tensor | None,
+        goes_mask: tf.Tensor | None,
         H: Callable | None,
         H_adjoint: Callable | None,
         y_obs: list[tf.Tensor] | tuple[tf.Tensor, ...] | None,
@@ -882,6 +889,7 @@ class WeatherForecaster:
             X: Input tensor including date encoding.
             x_b: Normalized background forecast state.
             x_g: Optional normalized GOES target channels.
+            goes_mask: One-channel mask shared by all dense GOES channels.
             H: Observation operator.
             H_adjoint: Adjoint of the observation operator.
             y_obs: Ground truth observations.
@@ -939,6 +947,7 @@ class WeatherForecaster:
                 t=step_t,
                 x_b=x_b,
                 x_g=x_g,
+                goes_mask=goes_mask,
                 **sda_guidance_params,
             )
 
@@ -1282,22 +1291,123 @@ class WeatherForecaster:
             logger.error(f"Forecast failed: {e}")
             raise
 
+    def _load_goes_guidance(
+        self,
+        model_input: np.ndarray,
+        base_dir: str,
+        date_str: str,
+        observation_config: ObservationPipelineConfig,
+    ) -> tuple[tf.Tensor | None, tf.Tensor, tf.Tensor | float]:
+        """Load and validate prepared GOES guidance for one analysis time."""
+        num_goes_channels = 10
+        nlat, nlon = self.input_shape[1], self.input_shape[2]
+        goes_config = observation_config.get_source("goes_abi")
+        goes_variance = goes_config.default_variance or 0.2
+        goes_mask = tf.zeros_like(model_input[..., :1], dtype=tf.float32)
+
+        if not goes_config.enabled:
+            return None, goes_mask, goes_variance
+
+        goes_path = os.path.join(base_dir, date_str, "goes_abi_obs.npz")
+        if not os.path.exists(goes_path):
+            if goes_config.required:
+                raise FileNotFoundError(
+                    f"Required prepared GOES observations not found: {goes_path}"
+                )
+            logger.warning(
+                "Prepared GOES observations not found at %s; continuing "
+                "without dense GOES guidance.",
+                goes_path,
+            )
+            return None, goes_mask, goes_variance
+
+        goes_observations = DenseObservationSet.load_npz(goes_path)
+        expected_bands = list(range(7, 17))
+        if not goes_observations.metadata.normalized:
+            raise ValueError(
+                "Prepared GOES values must be in normalized model space."
+            )
+        if goes_observations.metadata.attributes.get("bands") != expected_bands:
+            raise ValueError(
+                "Prepared GOES channels must be ordered as ABI bands 7-16."
+            )
+
+        expected_state_channels = np.arange(
+            self.predicted_channels,
+            self.predicted_channels + num_goes_channels,
+            dtype=np.int32,
+        )
+        if not np.array_equal(
+            goes_observations.state_channel_indices,
+            expected_state_channels,
+        ):
+            raise ValueError(
+                "Prepared GOES state channels do not match the trailing SDA channels."
+            )
+
+        expected_goes_shape = (
+            model_input.shape[0],
+            nlat,
+            nlon,
+            num_goes_channels,
+        )
+        if goes_observations.values.shape != expected_goes_shape:
+            raise ValueError(
+                f"Prepared GOES values have shape {goes_observations.values.shape}; "
+                f"expected {expected_goes_shape}."
+            )
+
+        raw_x_g = tf.convert_to_tensor(
+            goes_observations.values, dtype=tf.float32
+        )
+        goes_valid_mask = tf.convert_to_tensor(
+            goes_observations.valid_mask, dtype=tf.bool
+        )
+        if goes_valid_mask.shape[-1] != 1:
+            raise ValueError(
+                "Prepared GOES valid_mask must have one shared channel."
+            )
+
+        # Invalid regridded pixels must not introduce NaNs into the prior.
+        x_g = tf.where(goes_valid_mask, raw_x_g, tf.zeros_like(raw_x_g))
+        # Band 7 is the first channel in the configured GOES stack.
+        goes_mask = tf.cast(
+            tf.logical_and(goes_valid_mask, raw_x_g[..., :1] > 0.5),
+            tf.float32,
+        )
+        goes_variance = tf.convert_to_tensor(
+            goes_observations.variances, dtype=tf.float32
+        )
+        logger.info(
+            "Loaded GOES guidance from %s using scan %s.",
+            goes_path,
+            goes_observations.metadata.observation_time,
+        )
+        return x_g, goes_mask, goes_variance
+
     def run_data_assimilation(self, model: ForecastModel, model_input: np.ndarray, args):
         """Run data assimilation."""
         try:
             nlat, nlon = self.input_shape[1], self.input_shape[2]
+            init_datetime, init_year, init_month, init_day, init_hh = utils.validate_datetime(args.inittime)
+            date_str = f"{init_year}{init_month}{init_day}/{init_hh}"
+            observation_config = ObservationPipelineConfig.load_json(
+                args.obs_config
+            )
 
             # turn off jit
             tf.config.optimizer.set_jit(False)
 
             # Construct date encoding tensor
-            init_datetime = self.data_loader_hrrr.get_init_datetime()
             date_encoding = self.date_encoding_tensor(init_datetime, 0)
 
-            # GOES targets will be constructed separately in a future update.
             num_goes_channels = 10
-            x_g = None
-            goes_mask = tf.zeros_like(model_input[..., :1], dtype=tf.float32)
+            x_g, goes_mask, goes_variance = self._load_goes_guidance(
+                model_input=model_input,
+                base_dir=args.base_dir,
+                date_str=date_str,
+                observation_config=observation_config,
+            )
 
             # Downsample static channels and concatenate with date encoding
             start = 2 * self.predicted_channels + self.gfs_channels
@@ -1317,45 +1427,50 @@ class WeatherForecaster:
                 self.channel_maxs[:x_b.shape[-1]]
             )
 
-            # Construct the default set of station and observation files for this initialization time.
-            init_datetime, init_year, init_month, init_day, init_hh = utils.validate_datetime(args.inittime)
-            date_str = f"{init_year}{init_month}{init_day}/{init_hh}"
-            default_observation_specs = [
-                ("prepbufr_adpsfc", 0.08),  # Reliable surface data with representativeness error
-                ("prepbufr_adpupa", 0.05),  # High-confidence conventional upper-air soundings
-                ("prepbufr_aircar", 0.07),  # Generally high-quality automated aircraft reports
-                ("prepbufr_aircft", 0.10),  # Mixed aircraft data with time and location uncertainty
-                ("prepbufr_ascatw", 0.18),  # Scatterometer winds affected by rain and surface mismatch
-                ("prepbufr_gpsipw", 0.10),  # Good integrated moisture, but indirect vertical information
-                ("prepbufr_msonet", 0.15),  # Heterogeneous networks and surface representativeness error
-                ("prepbufr_proflr", 0.15),  # Wind profiler height and weather-contamination errors
-                ("prepbufr_rassda", 0.18),  # Retrieved virtual temperature with vertical mismatch
-                ("prepbufr_satwnd", 0.20),  # Satellite wind retrieval and height-assignment uncertainty
-                ("prepbufr_sfcshp", 0.12),  # Reliable marine data with sparse spatial sampling
-                ("prepbufr_vadwnd", 0.15),  # Radar-derived winds with volume-sampling effects
-                ("mrms", 0.10),  # High-quality reflectivity with grid and neighborhood mismatch
-            ]
-            default_station_files = [
-                f"{station_file}_locs.npz" for station_file, _ in default_observation_specs
-            ]
-            default_obs_files = [
-                f"{station_file}_obs.npz" for station_file, _ in default_observation_specs
-            ]
-            default_observation_uncertainties = [
-                variance for _, variance in default_observation_specs
-            ]
-
-            station_files = [
-                os.path.join(args.base_dir, date_str, path) for path in default_station_files
-            ]
-            obs_files = [
-                os.path.join(args.base_dir, date_str, path) for path in default_obs_files
-            ]
-            observation_type_uncertainties = default_observation_uncertainties
-            missing_obs_files = [
-                path for path in station_files + obs_files if not os.path.exists(path)
-            ]
-            has_obs = not missing_obs_files
+            # Load only point-observation sources explicitly enabled in the
+            # observation configuration. Optional missing sources are skipped.
+            station_files = []
+            obs_files = []
+            observation_type_uncertainties = []
+            for source in observation_config.enabled_sources:
+                if (
+                    source.representation is not ObservationKind.POINT
+                    or source.source_type != "legacy_npz"
+                ):
+                    continue
+                locations_file = os.path.join(
+                    args.base_dir,
+                    date_str,
+                    str(source.options["locations_file"]),
+                )
+                values_file = os.path.join(
+                    args.base_dir,
+                    date_str,
+                    str(source.options["values_file"]),
+                )
+                if os.path.exists(locations_file) and os.path.exists(values_file):
+                    if source.default_variance is None:
+                        raise ValueError(
+                            f"Point source {source.source_id!r} requires "
+                            "default_variance."
+                        )
+                    station_files.append(locations_file)
+                    obs_files.append(values_file)
+                    observation_type_uncertainties.append(
+                        source.default_variance
+                    )
+                elif source.required:
+                    raise FileNotFoundError(
+                        f"Required observation files are missing for "
+                        f"{source.source_id!r}."
+                    )
+                else:
+                    logger.warning(
+                        "Skipping optional observation source %s because its "
+                        "prepared files are missing.",
+                        source.source_id,
+                    )
+            has_obs = bool(station_files)
 
             # Load and merge station locations and observation data, or create pseudo-observations 
             # if no real data is available.
@@ -1519,7 +1634,7 @@ class WeatherForecaster:
                 "background_gamma": 0.03,
                 "background_guidance_scale": background_guidance_scale,
                 # GOES guidance parameters
-                "R_goes": 0.2,
+                "R_goes": goes_variance,
                 "goes_gamma": 0.02,
                 "goes_guidance_scale": 1.0,
             }
@@ -1530,6 +1645,7 @@ class WeatherForecaster:
             logger.info("Running data assimilation using SDA model...")
             y_analyses = self.predict_sda(
                 model, X_static, x_b=x_b, x_g=x_g,
+                goes_mask=goes_mask,
                 H=H, H_adjoint=H_adjoint,
                 y_obs=y_obs, sda_guidance_params=sda_guidance_params, member=0
             )
@@ -1614,7 +1730,9 @@ def parse_arguments():
     parser.add_argument("--neighborhood_sigma", dest="neighborhood_sigma", type=float, default=None,
                         help="Gaussian sigma for neighborhood kernel; ignored for uniform kernel.")
     parser.add_argument("--da_inference_steps", dest="da_inference_steps", required=False, type=int, default=100,
-                    help="Number of diffusion inference steps for data assimilation (default: 100).")
+                        help="Number of diffusion inference steps for data assimilation (default: 100).")
+    parser.add_argument("--obs_config", default=str(DEFAULT_OBSERVATION_CONFIG),
+                        help="Observation pipeline configuration JSON.")
     return parser.parse_args()
 
 

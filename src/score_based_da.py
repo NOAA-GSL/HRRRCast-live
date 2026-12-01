@@ -2421,6 +2421,7 @@ def compute_goes_gradient(
     x_0_goes: tf.Tensor,
     x_g: tf.Tensor,
     t: tf.Tensor,
+    goes_mask: tf.Tensor | None = None,
     R_goes: tf.Tensor | float = 0.1,
     goes_gamma: tf.Tensor | float = 0.01,
     goes_guidance_scale: tf.Tensor | float = 1.0,
@@ -2431,6 +2432,9 @@ def compute_goes_gradient(
     trailing GOES portion of the prior prediction, ``x_0_goes``. The
     predictive variance follows the same VP-coordinate form as background
     guidance, but uses independent GOES uncertainty and scale parameters.
+    ``goes_mask`` is a one-channel spatial mask shared by all GOES channels.
+    It is broadcast over the GOES state shape, and masked pixels contribute
+    zero guidance.
     """
     x_0_goes = tf.cast(x_0_goes, tf.float32)
     x_g = tf.stop_gradient(tf.cast(x_g, tf.float32))
@@ -2469,9 +2473,11 @@ def compute_goes_gradient(
             / (alpha_bar_t + 1e-12)
         )
         V_goes = tf.stop_gradient(tf.identity(R_goes + diffusion_goes_var))
-        return tf.identity(
-            goes_guidance_scale * (x_g - x_0_goes) / V_goes
-        )
+        gradient = goes_guidance_scale * (x_g - x_0_goes) / V_goes
+        if goes_mask is not None:
+            goes_mask = tf.cast(goes_mask, tf.bool)
+            gradient = tf.where(goes_mask, gradient, tf.zeros_like(gradient))
+        return tf.identity(gradient)
 
 
 # ==== Compute SDA guidance through the denoiser ====
@@ -2492,6 +2498,7 @@ def compute_sda_posterior_guidance(
     background_gamma: tf.Tensor | float = 0.01,
     background_guidance_scale: tf.Tensor | float = 1.0,
     x_g: tf.Tensor | None = None,
+    goes_mask: tf.Tensor | None = None,
     R_goes: tf.Tensor | float = 0.1,
     goes_gamma: tf.Tensor | float = 0.01,
     goes_guidance_scale: tf.Tensor | float = 1.0,
@@ -2515,7 +2522,8 @@ def compute_sda_posterior_guidance(
     Background guidance operates only on the leading weather channels, while
     dense GOES guidance operates only on the trailing channels. The latter two
     gradients are zero-padded to the complete state shape before all three
-    terms are added.
+    terms are added. When supplied, the one-channel ``goes_mask`` is shared by
+    every dense GOES channel.
 
     Returns ``(guided_x_0, posterior_guidance_score)``.
     """
@@ -2575,6 +2583,7 @@ def compute_sda_posterior_guidance(
             x_0_goes=x_0_goes,
             x_g=x_g,
             t=t,
+            goes_mask=goes_mask,
             R_goes=R_goes,
             goes_gamma=goes_gamma,
             goes_guidance_scale=goes_guidance_scale,
