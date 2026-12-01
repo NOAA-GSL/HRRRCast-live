@@ -868,6 +868,7 @@ class WeatherForecaster:
         model: ForecastModel,
         X: tf.Tensor,
         x_b: tf.Tensor,
+        x_g: tf.Tensor | None,
         H: Callable | None,
         H_adjoint: Callable | None,
         y_obs: list[tf.Tensor] | tuple[tf.Tensor, ...] | None,
@@ -880,6 +881,7 @@ class WeatherForecaster:
             model: Diffusion model used for prediction.
             X: Input tensor including date encoding.
             x_b: Normalized background forecast state.
+            x_g: Optional normalized GOES target channels.
             H: Observation operator.
             H_adjoint: Adjoint of the observation operator.
             y_obs: Ground truth observations.
@@ -888,10 +890,10 @@ class WeatherForecaster:
         Returns:
             tf.Tensor: Predicted outputs for the batch.
         """
-        num_output_channels = self.predicted_channels
+        num_goes_channels = 10
+        num_output_channels = self.predicted_channels + num_goes_channels
         nlat, nlon = self.input_shape[1], self.input_shape[2] 
-        nlat_sda, nlon_sda = tf.shape(X)[1], tf.shape(X)[2]
-        input_shape = [self.batch_size, nlat_sda, nlon_sda, num_output_channels]
+        input_shape = [self.batch_size, nlat, nlon, num_output_channels]
 
         # Generate initial noise for the member
         Xn = tf.random.normal(input_shape, dtype=tf.float32, seed=member)
@@ -905,11 +907,13 @@ class WeatherForecaster:
                 tf.concat([input_shape[:-1], [1]], axis=0),
                 tf.cast(step_t / NUM_DIFFUSION_STEPS, tf.float32),
             )
+            lead_encoding = tf.zeros_like(step_encoding, dtype=tf.float32)
             X_out = tf.concat(
                 [
                     X_noisy,
                     X_in,
                     step_encoding,
+                    lead_encoding,
                 ],
                 axis=-1, 
             )
@@ -934,6 +938,7 @@ class WeatherForecaster:
                 H_adjoint=H_adjoint,
                 t=step_t,
                 x_b=x_b,
+                x_g=x_g,
                 **sda_guidance_params,
             )
 
@@ -968,10 +973,6 @@ class WeatherForecaster:
                     Xn = ddim(Xn, epsilon_t, t, tm1, seed=member, eta=0.0)
                 else:
                     Xn = ddpm(Xn, epsilon_t, t, tm1, seed=member)
-
-        # Upsample from SDA
-        if nlat_sda != nlat or nlon_sda != nlon:
-            Xn = tf.image.resize(Xn, size=[nlat, nlon], method='bilinear')
 
         return Xn
 
@@ -1285,7 +1286,6 @@ class WeatherForecaster:
         """Run data assimilation."""
         try:
             nlat, nlon = self.input_shape[1], self.input_shape[2]
-            nlat_sda, nlon_sda = 530, 900
 
             # turn off jit
             tf.config.optimizer.set_jit(False)
@@ -1294,20 +1294,21 @@ class WeatherForecaster:
             init_datetime = self.data_loader_hrrr.get_init_datetime()
             date_encoding = self.date_encoding_tensor(init_datetime, 0)
 
+            # GOES targets will be constructed separately in a future update.
+            num_goes_channels = 10
+            x_g = None
+            goes_mask = tf.zeros_like(model_input[..., :1], dtype=tf.float32)
+
             # Downsample static channels and concatenate with date encoding
             start = 2 * self.predicted_channels + self.gfs_channels
             static_tensor = tf.convert_to_tensor(
                 model_input[:, :, :, start:start + self.static_channels], dtype=tf.float32)
-            X_static = tf.concat([static_tensor, date_encoding], axis=-1)
-            if nlat_sda != nlat or nlon_sda != nlon:
-                X_static = tf.image.resize(X_static, size=[nlat_sda, nlon_sda], method='bilinear')
+            X_static = tf.concat([static_tensor, goes_mask, date_encoding], axis=-1)
 
             # Extract the normalized background forecast state from model_input
             # and downsample it to the SDA grid.
             x_b = tf.convert_to_tensor(
                 model_input[:, :, :, :self.predicted_channels], dtype=tf.float32)
-            if nlat_sda != nlat or nlon_sda != nlon:
-                x_b = tf.image.resize(x_b, size=[nlat_sda, nlon_sda], method='bilinear')
 
             # clip input to range
             x_b = tf.clip_by_value(
@@ -1373,20 +1374,22 @@ class WeatherForecaster:
                 )
 
                 # clip observations to valid range
-                y_obs = [
-                    np.clip(
-                        observation_data[variable_index],
-                        self.channel_mins[variable_index],
-                        self.channel_maxs[variable_index],
-                    )
-                    for variable_index in sorted(observation_data)
-                ]
+                y_obs = []
+                for variable_index in sorted(observation_data):
+                    values = observation_data[variable_index]
+                    if variable_index < self.predicted_channels:
+                        values = np.clip(
+                            values,
+                            self.channel_mins[variable_index],
+                            self.channel_maxs[variable_index],
+                        )
+                    y_obs.append(values)
             else:
                 logger.warning(f"Using pseudo-observations.")
                 if True:
                     station_groups, station_locations_per_var = create_pseudo_station_locations(
-                        lat_size=nlat_sda,
-                        lon_size=nlon_sda,
+                        lat_size=nlat,
+                        lon_size=nlon,
                         subsampling_factor=args.subsampling_factor,
                         layout=args.station_layout,
                         operator_type=args.obs_operator,
@@ -1400,21 +1403,33 @@ class WeatherForecaster:
                     y_obs, station_groups, station_locations_per_var = None, {}, {}
 
             # Build observation operator and its adjoint for SDA guidance
+            num_sda_channels = self.predicted_channels + num_goes_channels
             H, H_adjoint = build_observation_operator(
                 args=args,
                 station_groups=station_groups,
                 station_locations_per_var=station_locations_per_var,
-                lat_size=nlat_sda,
-                lon_size=nlon_sda,
-                num_variables=self.predicted_channels,
+                lat_size=nlat,
+                lon_size=nlon,
+                num_variables=num_sda_channels,
                 level_size=len(self.metadata['levels']) + 1,
                 num_3d_fields=len(self.metadata['pl_vars']),
-                num_2d_fields=len(self.metadata['sfc_vars']),
+                num_2d_fields=(
+                    len(self.metadata['sfc_vars']) + num_goes_channels
+                ),
             )
 
             # Compute pseudo observations
             if not has_obs and H is not None:
-                y_obs = H(x_b)
+                # The pseudo operator currently selects weather channels only,
+                # but H validates the complete joint-state shape.
+                pseudo_state = tf.concat(
+                    [
+                        x_b,
+                        tf.zeros_like(x_b[..., :num_goes_channels]),
+                    ],
+                    axis=-1,
+                )
+                y_obs = H(pseudo_state)
                 x_b = None
 
             # Use merged, source-specific variances for real observations.
@@ -1450,7 +1465,7 @@ class WeatherForecaster:
             # counts decrease. Summing the inverse-density station scales
             # discounts observations whose operator stencils overlap.
             effective_observation_counts = np.zeros(
-                self.predicted_channels, dtype=np.float32
+                num_sda_channels, dtype=np.float32
             )
             if H is not None and H_adjoint is not None:
                 for variable_index, station_scales in zip(
@@ -1460,21 +1475,27 @@ class WeatherForecaster:
                         tf.reduce_sum(station_scales).numpy()
                     )
 
-            positive_effective_counts = effective_observation_counts[
-                effective_observation_counts > 0.0
+            background_observation_counts = effective_observation_counts[
+                :self.predicted_channels
+            ]
+            positive_effective_counts = background_observation_counts[
+                background_observation_counts > 0.0
             ]
             reference_observation_count = (
                 float(np.median(positive_effective_counts))
                 if positive_effective_counts.size
                 else 1.0
             )
-            minimum_background_scale = 1.0
-            maximum_background_scale = 2.5
+            minimum_background_scale = 0.5
+            maximum_background_scale = 1.25
             background_guidance_scale = (
                 minimum_background_scale
                 + (maximum_background_scale - minimum_background_scale)
                 * reference_observation_count
-                / (effective_observation_counts + reference_observation_count)
+                / (
+                    background_observation_counts
+                    + reference_observation_count
+                )
             ).astype(np.float32)
             background_guidance_scale = tf.convert_to_tensor(
                 background_guidance_scale, dtype=tf.float32
@@ -1497,6 +1518,10 @@ class WeatherForecaster:
                 "R_bck": 0.3,
                 "background_gamma": 0.03,
                 "background_guidance_scale": background_guidance_scale,
+                # GOES guidance parameters
+                "R_goes": 0.2,
+                "goes_gamma": 0.02,
+                "goes_guidance_scale": 1.0,
             }
 
             # Call SDA model and then change the model_input to the SDA output
@@ -1504,17 +1529,17 @@ class WeatherForecaster:
 
             logger.info("Running data assimilation using SDA model...")
             y_analyses = self.predict_sda(
-                model, X_static, x_b=x_b,
+                model, X_static, x_b=x_b, x_g=x_g,
                 H=H, H_adjoint=H_adjoint,
                 y_obs=y_obs, sda_guidance_params=sda_guidance_params, member=0
             )
-            y_analyses = tf.clip_by_value(
-                y_analyses,
-                self.channel_mins[:y_analyses.shape[-1]],
-                self.channel_maxs[:y_analyses.shape[-1]]
+            analysis_state = tf.clip_by_value(
+                y_analyses[..., :self.predicted_channels],
+                self.channel_mins[:self.predicted_channels],
+                self.channel_maxs[:self.predicted_channels],
             )
             logger.info("Data assimilation completed, updating model input with SDA analyses...")
-            model_input[:, :, :, :self.predicted_channels] = y_analyses.numpy()
+            model_input[:, :, :, :self.predicted_channels] = analysis_state.numpy()
 
             logger.info("Data assimilation completed successfully")
 

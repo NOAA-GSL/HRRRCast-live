@@ -2415,6 +2415,65 @@ def compute_background_gradient(
     )
 
 
+# ==== Compute GOES guidance in the clean state ====
+
+def compute_goes_gradient(
+    x_0_goes: tf.Tensor,
+    x_g: tf.Tensor,
+    t: tf.Tensor,
+    R_goes: tf.Tensor | float = 0.1,
+    goes_gamma: tf.Tensor | float = 0.01,
+    goes_guidance_scale: tf.Tensor | float = 1.0,
+) -> tf.Tensor:
+    """Compute Gaussian clean-state guidance for the GOES channels.
+
+    ``x_g`` is the normalized GOES target and must have the same shape as the
+    trailing GOES portion of the prior prediction, ``x_0_goes``. The
+    predictive variance follows the same VP-coordinate form as background
+    guidance, but uses independent GOES uncertainty and scale parameters.
+    """
+    x_0_goes = tf.cast(x_0_goes, tf.float32)
+    x_g = tf.stop_gradient(tf.cast(x_g, tf.float32))
+    R_goes = tf.cast(R_goes, tf.float32)
+    goes_gamma = tf.cast(goes_gamma, tf.float32)
+    goes_guidance_scale = tf.cast(goes_guidance_scale, tf.float32)
+
+    checks = [
+        tf.debugging.assert_equal(
+            tf.shape(x_g),
+            tf.shape(x_0_goes),
+            message="x_g must match the GOES portion of x_0.",
+        ),
+        tf.debugging.assert_all_finite(R_goes, "R_goes must be finite."),
+        tf.debugging.assert_positive(R_goes, "R_goes must be positive."),
+        tf.debugging.assert_all_finite(
+            goes_gamma, "goes_gamma must be finite."
+        ),
+        tf.debugging.assert_non_negative(
+            goes_gamma, "goes_gamma must be non-negative."
+        ),
+        tf.debugging.assert_all_finite(
+            goes_guidance_scale,
+            "goes_guidance_scale must be finite.",
+        ),
+        tf.debugging.assert_non_negative(
+            goes_guidance_scale,
+            "goes_guidance_scale must be non-negative.",
+        ),
+    ]
+    with tf.control_dependencies([check for check in checks if check is not None]):
+        alpha_bar_t = tf.cast(tf.gather(ALPHA_BAR, t), tf.float32)
+        diffusion_goes_var = (
+            goes_gamma
+            * (1.0 - alpha_bar_t)
+            / (alpha_bar_t + 1e-12)
+        )
+        V_goes = tf.stop_gradient(tf.identity(R_goes + diffusion_goes_var))
+        return tf.identity(
+            goes_guidance_scale * (x_g - x_0_goes) / V_goes
+        )
+
+
 # ==== Compute SDA guidance through the denoiser ====
 
 def compute_sda_posterior_guidance(
@@ -2432,6 +2491,10 @@ def compute_sda_posterior_guidance(
     R_bck: tf.Tensor | float = 0.1,
     background_gamma: tf.Tensor | float = 0.01,
     background_guidance_scale: tf.Tensor | float = 1.0,
+    x_g: tf.Tensor | None = None,
+    R_goes: tf.Tensor | float = 0.1,
+    goes_gamma: tf.Tensor | float = 0.01,
+    goes_guidance_scale: tf.Tensor | float = 1.0,
 ) -> tuple[tf.Tensor, tf.Tensor]:
     """Propagate clean-state likelihood and background guidance through the denoiser.
 
@@ -2446,13 +2509,33 @@ def compute_sda_posterior_guidance(
     clean-prediction correction
     ``delta_x_0 = (sigma_t^2 / mu_t) * likelihood_score``.
 
-    Returns ``(guided_x_0, posterior_guidance_score)``. Without ``x_b``, the
-    second value is the likelihood score used previously.
+    When ``x_g`` is supplied, its channel count identifies the trailing GOES
+    channels in ``x_0``. Observation guidance operates on the complete joint
+    state, allowing ``H`` to observe either weather or GOES channels.
+    Background guidance operates only on the leading weather channels, while
+    dense GOES guidance operates only on the trailing channels. The latter two
+    gradients are zero-padded to the complete state shape before all three
+    terms are added.
+
+    Returns ``(guided_x_0, posterior_guidance_score)``.
     """
     x_t = tf.cast(x_t, tf.float32)
     with tf.GradientTape() as tape:
         tape.watch(x_t)
         x_0 = tf.cast(denoise_fn(x_t), tf.float32)
+
+    if x_g is not None:
+        num_goes_channels = tf.shape(x_g)[-1]
+        state_end = tf.shape(x_0)[-1] - num_goes_channels
+        x_0_state = tf.identity(x_0[..., :state_end])
+        x_0_goes = tf.identity(x_0[..., state_end:])
+    elif x_b is not None:
+        state_end = tf.shape(x_b)[-1]
+        x_0_state = tf.identity(x_0[..., :state_end])
+        x_0_goes = tf.identity(x_0[..., state_end:])
+    else:
+        x_0_state = x_0
+        x_0_goes = None
 
     clean_posterior_gradient = tf.zeros_like(x_0, dtype=tf.float32)
     if y_obs is not None:
@@ -2467,17 +2550,41 @@ def compute_sda_posterior_guidance(
             gamma=gamma,
             guidance_scale=guidance_scale,
         )
-        clean_posterior_gradient = clean_posterior_gradient + clean_likelihood_gradient
+        clean_posterior_gradient = (
+            clean_posterior_gradient + clean_likelihood_gradient
+        )
     if x_b is not None:
         clean_background_gradient = compute_background_gradient(
-            x_0=x_0,
+            x_0=x_0_state,
             x_b=x_b,
             t=t,
             R_bck=R_bck,
             background_gamma=background_gamma,
             background_guidance_scale=background_guidance_scale,
         )
-        clean_posterior_gradient = clean_posterior_gradient + clean_background_gradient
+        if x_0_goes is not None:
+            clean_background_gradient = tf.concat(
+                [clean_background_gradient, tf.zeros_like(x_0_goes)], axis=-1
+            )
+        clean_posterior_gradient = (
+            clean_posterior_gradient + clean_background_gradient
+        )
+
+    if x_g is not None:
+        clean_goes_gradient = compute_goes_gradient(
+            x_0_goes=x_0_goes,
+            x_g=x_g,
+            t=t,
+            R_goes=R_goes,
+            goes_gamma=goes_gamma,
+            goes_guidance_scale=goes_guidance_scale,
+        )
+        clean_goes_gradient = tf.concat(
+            [tf.zeros_like(x_0_state), clean_goes_gradient], axis=-1
+        )
+        clean_posterior_gradient = (
+            clean_posterior_gradient + clean_goes_gradient
+        )
 
     posterior_guidance_score = tape.gradient(
         x_0,
