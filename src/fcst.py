@@ -1698,7 +1698,10 @@ def parse_arguments():
     parser.add_argument("--members", nargs='+', required=True, help="List of ensemble member IDs (e.g., 0 1 2 or 0,1,2)")
     parser.add_argument("--batch_size", type=int, default=1, help="Batch size for model inference")
     parser.add_argument("--no_diffusion", default=False, action="store_true", help="Turn off diffusion")
-    parser.add_argument("--sda_model_path", default=None, help="Optional path to Score-based DA model for data assimilation")
+    parser.add_argument("--run_da", default=False, action="store_true",
+                        help="Run data assimilation before forecasting")
+    parser.add_argument("--sda_model_path", default=None,
+                        help="Path to the Score-based DA model; required with --run_da")
     parser.add_argument("--base_dir", default="./", help="Base directory for input preprocessed files")
     parser.add_argument("--output_dir", default="./", help="Output directory for forecast files")
     parser.add_argument("--log_level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -1733,7 +1736,10 @@ def parse_arguments():
                         help="Number of diffusion inference steps for data assimilation (default: 100).")
     parser.add_argument("--obs_config", default=str(DEFAULT_OBSERVATION_CONFIG),
                         help="Observation pipeline configuration JSON.")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.run_da and not args.sda_model_path:
+        parser.error("--sda_model_path is required when --run_da is set.")
+    return args
 
 
 def main():
@@ -1829,7 +1835,7 @@ def main():
                                         noise_rho=args.noise_rho)
         
         # Run data assimilation
-        if args.sda_model_path:
+        if args.run_da:
             sda_model = ForecastModel()
             sda_model.load_model(args.sda_model_path)
 
