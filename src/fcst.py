@@ -1600,8 +1600,8 @@ class WeatherForecaster:
                 if positive_effective_counts.size
                 else 1.0
             )
-            minimum_background_scale = 0.5
-            maximum_background_scale = 1.25
+            minimum_background_scale = 0.1
+            maximum_background_scale = 0.25
             background_guidance_scale = (
                 minimum_background_scale
                 + (maximum_background_scale - minimum_background_scale)
@@ -1635,7 +1635,7 @@ class WeatherForecaster:
                 # GOES guidance parameters
                 "R_goes": goes_variance,
                 "goes_gamma": 0.02,
-                "goes_guidance_scale": 0.3,
+                "goes_guidance_scale": 0.1,
             }
 
             # Call SDA model and then change the model_input to the SDA output
@@ -1835,6 +1835,7 @@ def main():
         
         # Run data assimilation
         if args.run_da:
+            tf.keras.mixed_precision.set_global_policy("mixed_bfloat16")
             sda_model = ForecastModel()
             sda_model.load_model(args.sda_model_path)
 
@@ -1843,6 +1844,7 @@ def main():
             )
 
             sda_model.unload_model()
+            tf.keras.mixed_precision.set_global_policy("float32")
         else:
             logger.info("Skipping DA.")
 
