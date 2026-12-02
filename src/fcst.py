@@ -300,32 +300,9 @@ class WeatherForecaster:
             logger.error(f"Error loading/processing normalization file: {e}")
             raise
 
-        # Initialize per-member base noise anchors (on-the-fly generation in predict)
-        logger.info(f"Initializing member anchors for {len(self.members)} members")
+        # Forecast-only noise anchors are allocated after data assimilation so
+        # they do not consume GPU memory during the SDA denoiser backward pass.
         self.member_anchors: Dict[int, tf.Tensor] = {}
-
-        # Generate the base anchor for each member
-        for member in self.members:
-            if self.use_diffusion:
-                anchor = tf.random.stateless_normal(
-                    shape=(nlat, nlon, self.predicted_channels),
-                    dtype=tf.float32,
-                    seed=[member, 0]
-                )
-                anchor = tf.expand_dims(anchor, axis=0)
-            else:
-                anchor = tf.random.stateless_uniform(
-                    shape=(),
-                    minval=0.0,
-                    maxval=1.0,
-                    dtype=tf.float32,
-                    seed=[member, 0]
-                )
-                anchor = tf.tile(
-                    tf.reshape(anchor, (1, 1, 1, 1)),
-                    [1, nlat, nlon, 1]
-                )
-            self.member_anchors[member] = anchor
 
         # Per-member cumulative precipitation accumulation (diagnostic-only).
         # This is not part of the model state; it is maintained separately so we can
@@ -334,7 +311,38 @@ class WeatherForecaster:
             member: np.zeros((nlat, nlon), dtype=np.float32) for member in self.members
         }
 
-        logger.info("Member anchors initialized; noise will be generated on-the-fly during inference")
+    def _initialize_member_anchors(self) -> None:
+        """Allocate forecast noise anchors after data assimilation completes."""
+        if self.member_anchors:
+            return
+
+        nlat, nlon = self.input_shape[1], self.input_shape[2]
+        logger.info("Initializing member anchors for %d members", len(self.members))
+        for member in self.members:
+            if self.use_diffusion:
+                anchor = tf.random.stateless_normal(
+                    shape=(nlat, nlon, self.predicted_channels),
+                    dtype=tf.float32,
+                    seed=[member, 0],
+                )
+                anchor = tf.expand_dims(anchor, axis=0)
+            else:
+                anchor = tf.random.stateless_uniform(
+                    shape=(),
+                    minval=0.0,
+                    maxval=1.0,
+                    dtype=tf.float32,
+                    seed=[member, 0],
+                )
+                anchor = tf.tile(
+                    tf.reshape(anchor, (1, 1, 1, 1)),
+                    [1, nlat, nlon, 1],
+                )
+            self.member_anchors[member] = anchor
+        logger.info(
+            "Member anchors initialized; noise will be generated on-the-fly "
+            "during inference"
+        )
 
 
     def _compute_inference_steps(self, args, is_da: bool) -> None:
@@ -1272,6 +1280,8 @@ class WeatherForecaster:
         try:
             init_datetime = self.data_loader_hrrr.get_init_datetime()
 
+            self._initialize_member_anchors()
+
             logger.info(f"Running forecast for {init_datetime} with {lead_hours} hour lead time")
             logger.info(f"Model input shape: {model_input.shape}")
             logger.info(self.metadata)
@@ -1487,8 +1497,9 @@ class WeatherForecaster:
                         )
                     y_obs.append(values)
             else:
-                logger.warning(f"Using pseudo-observations.")
+                logger.warning(f"No observations available.")
                 if False:
+                    logger.warning(f"Using subsampled forecast as pseudo-observations.")
                     station_groups, station_locations_per_var = create_pseudo_station_locations(
                         lat_size=nlat,
                         lon_size=nlon,
@@ -1502,6 +1513,7 @@ class WeatherForecaster:
                         num_2d_fields=len(self.metadata['sfc_vars']),
                     )
                 else:
+                    logger.warning(f"Using background forecast as guidance.")
                     y_obs, station_groups, station_locations_per_var = None, {}, {}
 
             # Build observation operator and its adjoint for SDA guidance
