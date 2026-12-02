@@ -151,6 +151,9 @@ class ForecastModel:
 
     def __init__(self):
         self.model = None
+        self._predict_fn = None
+        self._predict_signature = None
+        self._input_dtype = None
 
     @staticmethod
     def setup_tf_environment() -> None:
@@ -192,6 +195,7 @@ class ForecastModel:
                 safe_mode=False, 
                 compile=False
             )
+            self._input_dtype = tf.float32
             logger.info("Model loaded successfully")
         except Exception as e:
             logger.error(f"Error loading model: {e}")
@@ -201,6 +205,11 @@ class ForecastModel:
         """Unload the current model and free memory."""
         if self.model is not None:
             logger.info("Unloading model")
+            # The traced function closes over the model, so release it before
+            # deleting the public model reference.
+            self._predict_fn = None
+            self._predict_signature = None
+            self._input_dtype = None
             del self.model
             self.model = None
             # Force garbage collection to free GPU memory
@@ -211,13 +220,44 @@ class ForecastModel:
         else:
             logger.warning("No model to unload")
     
-    def predict(self, input_data: np.ndarray) -> np.ndarray:
+    def predict(
+        self, input_data: Union[np.ndarray, tf.Tensor]
+    ) -> tf.Tensor:
         """Make prediction using the loaded model."""
         if self.model is None:
             raise RuntimeError("Model not loaded")
         
         try:
-            return self.model(input_data, training=False)
+            input_tensor = tf.convert_to_tensor(
+                input_data,
+                dtype=self._input_dtype,
+            )
+            input_shape = tuple(input_tensor.shape.as_list())
+            if any(dimension is None for dimension in input_shape):
+                raise ValueError(
+                    "Model prediction requires a fully defined input shape; "
+                    f"received {input_shape}."
+                )
+
+            input_signature = tf.TensorSpec(
+                shape=input_shape,
+                dtype=self._input_dtype,
+            )
+            if self._predict_signature != input_signature:
+                loaded_model = self.model
+
+                @tf.function(input_signature=[input_signature])
+                def predict_fn(concrete_input: tf.Tensor) -> tf.Tensor:
+                    return loaded_model(concrete_input, training=False)
+
+                self._predict_fn = predict_fn
+                self._predict_signature = input_signature
+                logger.info(
+                    "Tracing model inference with signature %s",
+                    input_signature,
+                )
+
+            return self._predict_fn(input_tensor)
         except Exception as e:
             logger.error(f"Error during model prediction: {e}")
             raise
