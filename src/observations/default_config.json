@@ -15,7 +15,6 @@
       "options": {
         "bands": [7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         "normalization_variables": ["CMI_C07", "CMI_C08", "CMI_C09", "CMI_C10", "CMI_C11", "CMI_C12", "CMI_C13", "CMI_C14", "CMI_C15", "CMI_C16"],
-        "state_channel_indices": [74, 75, 76, 77, 78, 79, 80, 81, 82, 83],
         "product": "ABI-L2-MCMIPC",
         "sector": "east",
         "selection": "nearest",

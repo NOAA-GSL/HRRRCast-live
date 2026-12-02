@@ -257,14 +257,12 @@ class DenseObservationSet:
     that shape or a singleton channel dimension shared by every dense channel.
     ``variances`` may be scalar, channel-wise, or any array broadcastable to
     the values shape. Invalid pixels may contain NaNs and are excluded by the
-    mask. ``state_channel_indices`` maps each dense channel to the joint SDA
-    state.
+    mask.
     """
 
     metadata: ObservationMetadata
     values: np.ndarray
     variances: np.ndarray | float
-    state_channel_indices: np.ndarray
     valid_mask: np.ndarray | None = None
     latitudes: np.ndarray | None = None
     longitudes: np.ndarray | None = None
@@ -273,14 +271,6 @@ class DenseObservationSet:
         values = np.asarray(self.values, dtype=np.float32)
         if values.ndim != 4 or any(size <= 0 for size in values.shape):
             raise ValueError("Dense values must have shape (batch, y, x, channels).")
-
-        channel_indices = np.asarray(self.state_channel_indices, dtype=np.int32)
-        if channel_indices.shape != (values.shape[-1],):
-            raise ValueError(
-                "state_channel_indices must contain one index per dense channel."
-            )
-        if np.any(channel_indices < 0) or np.unique(channel_indices).size != channel_indices.size:
-            raise ValueError("Dense state-channel indices must be unique and non-negative.")
 
         if self.valid_mask is None:
             valid_mask = np.isfinite(values)
@@ -322,7 +312,6 @@ class DenseObservationSet:
 
         self.values = values
         self.variances = variances
-        self.state_channel_indices = channel_indices
         self.valid_mask = valid_mask
         self.latitudes = latitudes
         self.longitudes = longitudes
@@ -335,7 +324,6 @@ class DenseObservationSet:
             "metadata_json": np.asarray(json.dumps(self.metadata.to_dict(), sort_keys=True)),
             "values": self.values,
             "variances": np.asarray(self.variances, dtype=np.float32),
-            "state_channel_indices": self.state_channel_indices,
             "valid_mask": self.valid_mask,
         }
         if self.latitudes is not None:
@@ -358,7 +346,6 @@ class DenseObservationSet:
                 metadata=metadata,
                 values=np.asarray(archive["values"]),
                 variances=np.asarray(archive["variances"]),
-                state_channel_indices=np.asarray(archive["state_channel_indices"]),
                 valid_mask=np.asarray(archive["valid_mask"]),
                 latitudes=latitudes,
                 longitudes=longitudes,

@@ -439,13 +439,6 @@ def prepare_goes_observations(
     if len(normalization_variables) != len(variable_names):
         raise ValueError("normalization_variables must contain one name per GOES band.")
 
-    raw_state_indices = config.options.get("state_channel_indices")
-    if raw_state_indices is None:
-        raise ValueError("GOES configuration must define state_channel_indices.")
-    state_channel_indices = np.asarray(raw_state_indices, dtype=np.int32)
-    if state_channel_indices.shape != (len(variable_names),):
-        raise ValueError("state_channel_indices must contain one index per GOES band.")
-
     hrrr_latitudes, hrrr_longitudes = load_hrrr_grid(hrrr_grid_path)
     with xr.open_dataset(asset.path) as source_dataset:
         missing = [name for name in variable_names if name not in source_dataset]
@@ -535,7 +528,6 @@ def prepare_goes_observations(
         metadata=metadata,
         values=values,
         variances=np.asarray(config.default_variance, dtype=np.float32),
-        state_channel_indices=state_channel_indices,
         valid_mask=valid_mask,
         latitudes=hrrr_latitudes,
         longitudes=hrrr_longitudes,

@@ -1332,19 +1332,6 @@ class WeatherForecaster:
                 "Prepared GOES channels must be ordered as ABI bands 7-16."
             )
 
-        expected_state_channels = np.arange(
-            self.predicted_channels,
-            self.predicted_channels + num_goes_channels,
-            dtype=np.int32,
-        )
-        if not np.array_equal(
-            goes_observations.state_channel_indices,
-            expected_state_channels,
-        ):
-            raise ValueError(
-                "Prepared GOES state channels do not match the trailing SDA channels."
-            )
-
         expected_goes_shape = (
             model_input.shape[0],
             nlat,
@@ -1501,7 +1488,7 @@ class WeatherForecaster:
                     y_obs.append(values)
             else:
                 logger.warning(f"Using pseudo-observations.")
-                if True:
+                if False:
                     station_groups, station_locations_per_var = create_pseudo_station_locations(
                         lat_size=nlat,
                         lon_size=nlon,
@@ -1636,7 +1623,7 @@ class WeatherForecaster:
                 # GOES guidance parameters
                 "R_goes": goes_variance,
                 "goes_gamma": 0.02,
-                "goes_guidance_scale": 1.0,
+                "goes_guidance_scale": 0.3,
             }
 
             # Call SDA model and then change the model_input to the SDA output

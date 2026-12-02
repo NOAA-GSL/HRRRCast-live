@@ -25,3 +25,6 @@ dependencies:
   - cf-units
   - grib2io
   - scikit-image
+  - s3fs
+  - gcsfs
+  - fsspec
