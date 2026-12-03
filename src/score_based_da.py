@@ -2104,6 +2104,34 @@ def create_composed_observation_operator(
 
 # ==== Compute likelihood guidance in the clean state ====
 
+@dataclass(frozen=True)
+class PointGuidance:
+    """Specification for point observations mapped through an operator pair."""
+
+    observations: list[tf.Tensor] | tuple[tf.Tensor, ...]
+    operator: Callable
+    adjoint: Callable
+    variance: float | tf.Tensor | list[tf.Tensor] | tuple[tf.Tensor, ...] = 0.1
+    gamma: float = 0.01
+    guidance_scale: (
+        float
+        | tf.Tensor
+        | list[float | tf.Tensor]
+        | tuple[float | tf.Tensor, ...]
+    ) = 1.0
+    weights: tf.Tensor | list | np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.observations, (list, tuple)):
+            raise TypeError(
+                "Point guidance observations must contain one tensor per "
+                "observation block."
+            )
+        if not callable(self.operator) or not callable(self.adjoint):
+            raise TypeError(
+                "Point guidance operator and adjoint must both be callable."
+            )
+
 def compute_observation_density_factors(
     H: Callable,
     H_adjoint: Callable,
@@ -2356,6 +2384,42 @@ def compute_likelihood_gradient(
 
 # ==== Compute dense guidance in the clean state ====
 
+@dataclass(frozen=True)
+class DenseGuidance:
+    """Specification for one colocated dense guidance term.
+
+    ``channel_indices`` identifies the channels in the complete denoiser state
+    corresponding to the final axis of ``target``. Separate terms may select
+    overlapping channels; their clean-state gradients are added.
+    """
+
+    target: tf.Tensor
+    channel_indices: tuple[int, ...]
+    variance: tf.Tensor | float = 0.1
+    gamma: tf.Tensor | float = 0.01
+    guidance_scale: tf.Tensor | float = 1.0
+    mask: tf.Tensor | None = None
+
+    def __post_init__(self) -> None:
+        indices = tuple(self.channel_indices)
+        if not indices:
+            raise ValueError("Dense guidance must select at least one channel.")
+        if any(
+            isinstance(index, (bool, np.bool_))
+            or not isinstance(index, (int, np.integer))
+            or index < 0
+            for index in indices
+        ):
+            raise ValueError(
+                "Dense guidance channel indices must be non-negative integers."
+            )
+        if len(set(indices)) != len(indices):
+            raise ValueError(
+                "Dense guidance channel indices must be unique within a term."
+            )
+        object.__setattr__(self, "channel_indices", tuple(map(int, indices)))
+
+
 def compute_dense_observation_gradient(
     prediction: tf.Tensor,
     target: tf.Tensor,
@@ -2447,54 +2511,21 @@ def compute_dense_observation_gradient(
 def compute_sda_posterior_guidance(
     x_t: tf.Tensor,
     denoise_fn: Callable[[tf.Tensor], tf.Tensor],
-    y_obs: list[tf.Tensor] | tuple[tf.Tensor, ...] | None,
-    H: Callable | None,
-    H_adjoint: Callable | None,
     t: tf.Tensor,
-    weights: tf.Tensor | list | np.ndarray | None = None,
-    R_obs: float | tf.Tensor | list[tf.Tensor] | tuple[tf.Tensor, ...] = 0.1,
-    gamma: float = 0.01,
-    guidance_scale: float | tf.Tensor | list[float | tf.Tensor] | tuple[float | tf.Tensor, ...] = 1.0,
-    x_bck: tf.Tensor | None = None,
-    R_bck: tf.Tensor | float = 0.1,
-    background_gamma: tf.Tensor | float = 0.01,
-    background_guidance_scale: tf.Tensor | float = 1.0,
-    x_goes: tf.Tensor | None = None,
-    goes_mask: tf.Tensor | None = None,
-    R_goes: tf.Tensor | float = 0.1,
-    goes_gamma: tf.Tensor | float = 0.01,
-    goes_guidance_scale: tf.Tensor | float = 1.0,
-    x_mrms: tf.Tensor | None = None,
-    mrms_mask: tf.Tensor | None = None,
-    R_mrms: tf.Tensor | float = 0.1,
-    mrms_channel_index: int | None = None,
-    mrms_gamma: tf.Tensor | float = 0.01,
-    mrms_guidance_scale: tf.Tensor | float = 1.0,
+    point_guidance: PointGuidance | None = None,
+    dense_guidance: Sequence[DenseGuidance] | None = None,
 ) -> tuple[tf.Tensor, tf.Tensor]:
-    """Propagate clean-state likelihood and background guidance through the denoiser.
+    """Propagate clean-state point and dense guidance through the denoiser.
 
-    ``compute_likelihood_gradient`` supplies the clean-state guidance using the
-    paper likelihood variance. When ``x_bck`` is supplied, it defines an
-    additional Gaussian background factor centered at ``x_bck`` with predictive
-    variance ``R_bck + background_gamma * sigma_t^2 / mu_t^2``. Its
-    clean-state log-density gradient,
-    scaled by ``background_guidance_scale``, is added to the likelihood
-    gradient. This function then computes
+    ``PointGuidance`` supplies point observations together with their operator,
+    adjoint, variance, diffusion gamma, scale, and optional channel weights.
+    Each ``DenseGuidance`` defines an additional Gaussian factor over selected
+    channels of the complete denoiser state. Dense terms may overlap; their
+    gradients are scattered back to the full state and added. This function
+    then computes
     ``J_D(x_t)^T g_0`` and converts that noisy-state score to the equivalent VP
     clean-prediction correction
     ``delta_x_0 = (sigma_t^2 / mu_t) * likelihood_score``.
-
-    When ``x_goes`` is supplied, its channel count identifies the trailing GOES
-    channels in ``x_0``. Observation guidance operates on the complete joint
-    state, allowing ``H`` to observe either weather or GOES channels.
-    Background guidance operates only on the leading weather channels, while
-    dense GOES guidance operates only on the trailing channels. The latter two
-    gradients are zero-padded to the complete state shape before all three
-    terms are added. When supplied, the one-channel ``goes_mask`` is shared by
-    every dense GOES channel. When ``x_mrms`` is supplied, it guides exactly
-    one existing weather-state channel, selected by ``mrms_channel_index``.
-    Its dense mask and quality-adjusted per-cell variance are applied directly
-    on the model grid rather than converted to sparse point observations.
 
     Returns ``(guided_x_0, posterior_guidance_score)``.
     """
@@ -2503,92 +2534,48 @@ def compute_sda_posterior_guidance(
         tape.watch(x_t)
         x_0 = tf.cast(denoise_fn(x_t), tf.float32)
 
-    if x_goes is not None:
-        num_goes_channels = tf.shape(x_goes)[-1]
-        state_end = tf.shape(x_0)[-1] - num_goes_channels
-        x_0_state = tf.identity(x_0[..., :state_end])
-        x_0_goes = tf.identity(x_0[..., state_end:])
-    elif x_bck is not None:
-        state_end = tf.shape(x_bck)[-1]
-        x_0_state = tf.identity(x_0[..., :state_end])
-        x_0_goes = tf.identity(x_0[..., state_end:])
-    else:
-        x_0_state = x_0
-        x_0_goes = None
-
     clean_posterior_gradient = tf.zeros_like(x_0, dtype=tf.float32)
-    if y_obs is not None:
+    if point_guidance is not None:
         clean_likelihood_gradient = compute_likelihood_gradient(
             x_0=x_0,
-            y_obs=y_obs,
-            H=H,
-            H_adjoint=H_adjoint,
+            y_obs=point_guidance.observations,
+            H=point_guidance.operator,
+            H_adjoint=point_guidance.adjoint,
             t=t,
-            weights=weights,
-            R_obs=R_obs,
-            gamma=gamma,
-            guidance_scale=guidance_scale,
+            weights=point_guidance.weights,
+            R_obs=point_guidance.variance,
+            gamma=point_guidance.gamma,
+            guidance_scale=point_guidance.guidance_scale,
         )
         clean_posterior_gradient = (
             clean_posterior_gradient + clean_likelihood_gradient
         )
-    if x_bck is not None:
-        clean_background_gradient = compute_dense_observation_gradient(
-            prediction=x_0_state,
-            target=x_bck,
+    for dense_term in dense_guidance or ():
+        channel_indices = tf.constant(
+            dense_term.channel_indices, dtype=tf.int32
+        )
+        selected_prediction = tf.gather(x_0, channel_indices, axis=-1)
+        selected_gradient = compute_dense_observation_gradient(
+            prediction=selected_prediction,
+            target=dense_term.target,
             t=t,
-            observation_variance=R_bck,
-            diffusion_gamma=background_gamma,
-            guidance_scale=background_guidance_scale,
+            valid_mask=dense_term.mask,
+            observation_variance=dense_term.variance,
+            diffusion_gamma=dense_term.gamma,
+            guidance_scale=dense_term.guidance_scale,
         )
-        if x_0_goes is not None:
-            clean_background_gradient = tf.concat(
-                [clean_background_gradient, tf.zeros_like(x_0_goes)], axis=-1
-            )
-        clean_posterior_gradient = (
-            clean_posterior_gradient + clean_background_gradient
-        )
-
-    if x_goes is not None:
-        clean_goes_gradient = compute_dense_observation_gradient(
-            prediction=x_0_goes,
-            target=x_goes,
-            t=t,
-            valid_mask=goes_mask,
-            observation_variance=R_goes,
-            diffusion_gamma=goes_gamma,
-            guidance_scale=goes_guidance_scale,
-        )
-        clean_goes_gradient = tf.concat(
-            [tf.zeros_like(x_0_state), clean_goes_gradient], axis=-1
-        )
-        clean_posterior_gradient = (
-            clean_posterior_gradient + clean_goes_gradient
-        )
-
-    if x_mrms is not None:
-        x_0_mrms = tf.identity(
-            x_0_state[..., mrms_channel_index:mrms_channel_index + 1]
-        )
-        clean_mrms_channel_gradient = compute_dense_observation_gradient(
-            prediction=x_0_mrms,
-            target=x_mrms,
-            t=t,
-            valid_mask=mrms_mask,
-            observation_variance=R_mrms,
-            diffusion_gamma=mrms_gamma,
-            guidance_scale=mrms_guidance_scale,
-        )
-        mrms_channel_selector = tf.one_hot(
-            mrms_channel_index,
+        channel_selector = tf.one_hot(
+            channel_indices,
             depth=tf.shape(x_0)[-1],
             dtype=tf.float32,
         )
-        clean_mrms_gradient = (
-            clean_mrms_channel_gradient * mrms_channel_selector
+        full_state_gradient = tf.tensordot(
+            selected_gradient,
+            channel_selector,
+            axes=[[-1], [0]],
         )
         clean_posterior_gradient = (
-            clean_posterior_gradient + clean_mrms_gradient
+            clean_posterior_gradient + full_state_gradient
         )
 
     posterior_guidance_score = tape.gradient(

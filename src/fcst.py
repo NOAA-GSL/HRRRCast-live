@@ -47,6 +47,8 @@ from transform import (
     inverse_neg_log_transform_array,
 )
 from score_based_da import (
+    DenseGuidance,
+    PointGuidance,
     compute_sda_posterior_guidance,
     build_observation_operator,
     create_pseudo_station_locations,
@@ -921,16 +923,8 @@ class WeatherForecaster:
         self,
         model: ForecastModel,
         X: tf.Tensor,
-        x_bck: tf.Tensor | None,
-        x_goes: tf.Tensor | None,
-        goes_mask: tf.Tensor | None,
-        x_mrms: tf.Tensor | None,
-        mrms_mask: tf.Tensor | None,
-        mrms_channel_index: int | None,
-        H: Callable | None,
-        H_adjoint: Callable | None,
-        y_obs: list[tf.Tensor] | tuple[tf.Tensor, ...] | None,
-        sda_guidance_params: Dict[str, object],
+        point_guidance: PointGuidance | None,
+        dense_guidance: list[DenseGuidance],
         member: int = 0,
     ) -> tf.Tensor:
         """
@@ -938,16 +932,8 @@ class WeatherForecaster:
         Args:
             model: Diffusion model used for prediction.
             X: Input tensor including date encoding.
-            x_bck: Normalized background forecast state.
-            x_goes: Optional normalized GOES target channels.
-            goes_mask: One-channel mask shared by all dense GOES channels.
-            x_mrms: Optional normalized dense MRMS REFC target.
-            mrms_mask: One-channel validity mask for dense MRMS guidance.
-            mrms_channel_index: Weather-state channel constrained by MRMS.
-            H: Observation operator.
-            H_adjoint: Adjoint of the observation operator.
-            y_obs: Ground truth observations.
-            sda_guidance_params: Observation and background guidance parameters.
+            point_guidance: Optional point observations and operator guidance.
+            dense_guidance: Dense targets and their channel mappings and tuning.
             member (int): Ensemble member seed.
         Returns:
             tf.Tensor: Predicted outputs for the batch.
@@ -995,17 +981,9 @@ class WeatherForecaster:
             x_0_pred, _ = compute_sda_posterior_guidance(
                 x_t=X_noisy,
                 denoise_fn=denoise_fn,
-                y_obs=y_obs,
-                H=H,
-                H_adjoint=H_adjoint,
                 t=step_t,
-                x_bck=x_bck,
-                x_goes=x_goes,
-                goes_mask=goes_mask,
-                x_mrms=x_mrms,
-                mrms_mask=mrms_mask,
-                mrms_channel_index=mrms_channel_index,
-                **sda_guidance_params,
+                point_guidance=point_guidance,
+                dense_guidance=dense_guidance,
             )
 
             eps = compute_epsilon(X_noisy, x_0_pred, step_t)
@@ -1792,37 +1770,65 @@ class WeatherForecaster:
                 float(tf.reduce_max(background_guidance_scale).numpy()),
             )
 
-            # Set guidance parameters
-            sda_guidance_params: Dict[str, object] = {
-                # observation guidance parameters
-                "R_obs": R_obs,
-                "gamma": 0.01,
-                "guidance_scale": guidance_scale,
-                # GOES guidance parameters
-                "R_goes": goes_variance,
-                "goes_gamma": 0.02,
-                "goes_guidance_scale": 0.1,
-                # Dense MRMS REFC guidance parameters
-                "R_mrms": mrms_variance,
-                "mrms_gamma": 0.02,
-                "mrms_guidance_scale": 0.1,
-                # background guidance parameters
-                "R_bck": 0.3,
-                "background_gamma": 0.03,
-                "background_guidance_scale": background_guidance_scale,
-            }
+            point_guidance = (
+                PointGuidance(
+                    observations=y_obs,
+                    operator=H,
+                    adjoint=H_adjoint,
+                    variance=R_obs,
+                    gamma=0.01,
+                    guidance_scale=guidance_scale,
+                )
+                if y_obs is not None
+                else None
+            )
+
+            dense_guidance = []
+            if x_bck is not None:
+                dense_guidance.append(
+                    DenseGuidance(
+                        target=x_bck,
+                        channel_indices=tuple(range(self.predicted_channels)),
+                        variance=0.3,
+                        gamma=0.03,
+                        guidance_scale=background_guidance_scale,
+                    )
+                )
+            if x_goes is not None:
+                dense_guidance.append(
+                    DenseGuidance(
+                        target=x_goes,
+                        channel_indices=tuple(
+                            range(self.predicted_channels, num_sda_channels)
+                        ),
+                        variance=goes_variance,
+                        gamma=0.02,
+                        guidance_scale=0.1,
+                        mask=goes_mask,
+                    )
+                )
+            if x_mrms is not None:
+                dense_guidance.append(
+                    DenseGuidance(
+                        target=x_mrms,
+                        channel_indices=(mrms_channel_index,),
+                        variance=mrms_variance,
+                        gamma=0.02,
+                        guidance_scale=0.1,
+                        mask=mrms_mask,
+                    )
+                )
 
             # Call SDA model and then change the model_input to the SDA output
             self._compute_inference_steps(args, is_da=True)
 
             logger.info("Running data assimilation using SDA model...")
             y_analyses = self.predict_sda(
-                model, X_static, x_bck=x_bck, x_goes=x_goes,
-                goes_mask=goes_mask,
-                x_mrms=x_mrms, mrms_mask=mrms_mask,
-                mrms_channel_index=mrms_channel_index,
-                H=H, H_adjoint=H_adjoint,
-                y_obs=y_obs, sda_guidance_params=sda_guidance_params, member=0
+                model,
+                X_static,
+                point_guidance=point_guidance,
+                dense_guidance=dense_guidance,
+                member=0,
             )
             analysis_state = tf.clip_by_value(
                 y_analyses[..., :self.predicted_channels],
