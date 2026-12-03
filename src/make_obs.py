@@ -10,8 +10,12 @@ from pathlib import Path
 from observations import DEFAULT_OBSERVATION_CONFIG, ObservationPipelineConfig
 from observations.sources import (
     GoesScanAsset,
+    MrmsAsset,
+    find_local_mrms,
     find_local_scan,
+    mrms_time_from_path,
     prepare_goes_observations,
+    prepare_mrms_observations,
     satellite_from_path,
     scan_start_from_path,
 )
@@ -38,36 +42,63 @@ def prepare_observations(
     analysis_time, year, month, day, hour = utils.validate_datetime(inittime)
     pipeline_config = ObservationPipelineConfig.load_json(config_path)
     source_config = pipeline_config.get_source(source_id)
-    if source_config.source_type != "goes_abi":
+    input_directory = Path(base_dir) / f"{year}{month}{day}" / hour
+    prepared_directory = Path(output_dir) / f"{year}{month}{day}" / hour
+    prepared_directory.mkdir(parents=True, exist_ok=True)
+    output_path = prepared_directory / f"{source_id}_obs.npz"
+
+    if source_config.source_type == "goes_abi":
+        if raw_file is None:
+            asset = find_local_scan(input_directory, analysis_time, source_config)
+        else:
+            raw_path = Path(raw_file)
+            asset = GoesScanAsset(
+                path=raw_path,
+                object_key=raw_path.name,
+                scan_time=scan_start_from_path(raw_path),
+                satellite=satellite_from_path(raw_path),
+            )
+        prepare_goes_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+            weights_path=weights_file,
+        )
+    elif source_config.source_type == "mrms":
+        if raw_file is None:
+            mrms_asset = find_local_mrms(
+                input_directory, analysis_time, source_config
+            )
+        else:
+            raw_path = Path(raw_file)
+            local_asset = find_local_mrms(
+                raw_path.parent, analysis_time, source_config
+            )
+            mrms_asset = MrmsAsset(
+                path=raw_path,
+                object_key=raw_path.name,
+                observation_time=mrms_time_from_path(raw_path),
+                quality_path=local_asset.quality_path,
+                quality_object_key=local_asset.quality_object_key,
+                quality_time=local_asset.quality_time,
+            )
+        prepare_mrms_observations(
+            asset=mrms_asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+            weights_path=weights_file,
+        )
+    else:
         raise NotImplementedError(
             f"Preparation is not implemented for source type "
             f"{source_config.source_type!r}."
         )
-
-    input_directory = Path(base_dir) / f"{year}{month}{day}" / hour
-    if raw_file is None:
-        asset = find_local_scan(input_directory, analysis_time, source_config)
-    else:
-        raw_path = Path(raw_file)
-        asset = GoesScanAsset(
-            path=raw_path,
-            object_key=raw_path.name,
-            scan_time=scan_start_from_path(raw_path),
-            satellite=satellite_from_path(raw_path),
-        )
-
-    prepared_directory = Path(output_dir) / f"{year}{month}{day}" / hour
-    prepared_directory.mkdir(parents=True, exist_ok=True)
-    output_path = prepared_directory / f"{source_id}_obs.npz"
-    prepare_goes_observations(
-        asset=asset,
-        analysis_time=analysis_time,
-        hrrr_grid_path=hrrr_grid_file,
-        normalization_path=normalization_file,
-        output_path=output_path,
-        config=source_config,
-        weights_path=weights_file,
-    )
     LOGGER.info("Prepared observations available at %s", output_path)
     return output_path
 
@@ -104,7 +135,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--raw_file",
         default=None,
-        help="Optional explicit raw GOES NetCDF file.",
+        help="Optional explicit raw observation file.",
     )
     parser.add_argument(
         "--weights_file",

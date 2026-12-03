@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 
 from observations import DEFAULT_OBSERVATION_CONFIG, ObservationPipelineConfig
-from observations.sources import download_nearest_scan
+from observations.sources import download_nearest_mrms, download_nearest_scan
 import utils
 from utils import setup_logging
 
@@ -27,19 +27,25 @@ def download_observations(
     analysis_time, year, month, day, hour = utils.validate_datetime(inittime)
     pipeline_config = ObservationPipelineConfig.load_json(config_path)
     source_config = pipeline_config.get_source(source_id)
-    if source_config.source_type != "goes_abi":
+    output_directory = Path(base_dir) / f"{year}{month}{day}" / hour
+    if source_config.source_type == "goes_abi":
+        asset = download_nearest_scan(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    elif source_config.source_type == "mrms":
+        asset = download_nearest_mrms(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    else:
         raise NotImplementedError(
             f"Raw retrieval is not implemented for source type "
             f"{source_config.source_type!r}."
         )
-
-    output_directory = Path(base_dir) / f"{year}{month}{day}" / hour
-    asset = download_nearest_scan(
-        analysis_time,
-        output_directory,
-        source_config,
-    )
-    LOGGER.info("GOES scan available at %s", asset.path)
+    LOGGER.info("%s observation available at %s", source_id, asset.path)
     return asset
 
 

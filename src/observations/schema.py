@@ -255,9 +255,10 @@ class DenseObservationSet:
 
     ``values`` has shape ``(batch, y, x, channels)``. ``valid_mask`` may have
     that shape or a singleton channel dimension shared by every dense channel.
-    ``variances`` may be scalar, channel-wise, or any array broadcastable to
-    the values shape. Invalid pixels may contain NaNs and are excluded by the
-    mask.
+    ``variances``, ``quality``, and ``observation_age_minutes`` may be scalar,
+    channel-wise, or any array broadcastable to the values shape. Quality is
+    dimensionless on ``[0, 1]``. Invalid pixels may contain NaNs and are
+    excluded by the mask.
     """
 
     metadata: ObservationMetadata
@@ -266,6 +267,8 @@ class DenseObservationSet:
     valid_mask: np.ndarray | None = None
     latitudes: np.ndarray | None = None
     longitudes: np.ndarray | None = None
+    quality: np.ndarray | float | None = None
+    observation_age_minutes: np.ndarray | float | None = None
 
     def __post_init__(self) -> None:
         values = np.asarray(self.values, dtype=np.float32)
@@ -295,6 +298,37 @@ class DenseObservationSet:
         if np.any(broadcast_variances[broadcast_valid_mask] <= 0.0):
             raise ValueError("Dense variances must be positive at valid pixels.")
 
+        quality = None
+        if self.quality is not None:
+            quality = np.asarray(self.quality, dtype=np.float32)
+            try:
+                broadcast_quality = np.broadcast_to(quality, values.shape)
+            except ValueError as exc:
+                raise ValueError("quality is not broadcastable to dense values.") from exc
+            valid_quality = broadcast_quality[broadcast_valid_mask]
+            if not np.all(np.isfinite(valid_quality)):
+                raise ValueError("Dense quality must be finite at valid pixels.")
+            if np.any((valid_quality < 0.0) | (valid_quality > 1.0)):
+                raise ValueError("Dense quality must be between zero and one.")
+
+        observation_age_minutes = None
+        if self.observation_age_minutes is not None:
+            observation_age_minutes = np.asarray(
+                self.observation_age_minutes, dtype=np.float32
+            )
+            try:
+                broadcast_age = np.broadcast_to(
+                    observation_age_minutes, values.shape
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    "observation_age_minutes is not broadcastable to dense values."
+                ) from exc
+            if not np.all(np.isfinite(broadcast_age[broadcast_valid_mask])):
+                raise ValueError(
+                    "Dense observation age must be finite at valid pixels."
+                )
+
         if (self.latitudes is None) != (self.longitudes is None):
             raise ValueError("latitudes and longitudes must be supplied together.")
         latitudes = None
@@ -315,6 +349,8 @@ class DenseObservationSet:
         self.valid_mask = valid_mask
         self.latitudes = latitudes
         self.longitudes = longitudes
+        self.quality = quality
+        self.observation_age_minutes = observation_age_minutes
 
     def save_npz(self, path: str | Path) -> None:
         """Write one self-describing compressed NPZ archive."""
@@ -329,6 +365,10 @@ class DenseObservationSet:
         if self.latitudes is not None:
             payload["latitudes"] = self.latitudes
             payload["longitudes"] = self.longitudes
+        if self.quality is not None:
+            payload["quality"] = self.quality
+        if self.observation_age_minutes is not None:
+            payload["observation_age_minutes"] = self.observation_age_minutes
         np.savez_compressed(Path(path), **payload)
 
     @classmethod
@@ -349,5 +389,15 @@ class DenseObservationSet:
                 valid_mask=np.asarray(archive["valid_mask"]),
                 latitudes=latitudes,
                 longitudes=longitudes,
+                quality=(
+                    np.asarray(archive["quality"])
+                    if "quality" in archive
+                    else None
+                ),
+                observation_age_minutes=(
+                    np.asarray(archive["observation_age_minutes"])
+                    if "observation_age_minutes" in archive
+                    else None
+                ),
             )
         return result
