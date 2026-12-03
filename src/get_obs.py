@@ -6,8 +6,13 @@ from __future__ import annotations
 import argparse
 import logging
 from pathlib import Path
+from typing import Sequence
 
-from observations import DEFAULT_OBSERVATION_CONFIG, ObservationPipelineConfig
+from observations import (
+    DEFAULT_OBSERVATION_CONFIG,
+    ObservationPipelineConfig,
+    ObservationSourceConfig,
+)
 from observations.sources import download_nearest_mrms, download_nearest_scan
 import utils
 from utils import setup_logging
@@ -16,42 +21,84 @@ from utils import setup_logging
 LOGGER = logging.getLogger(__name__)
 
 
+def _download_source(analysis_time, output_directory, source_config):
+    """Download one configured observation source."""
+    if source_config.source_type == "goes_abi":
+        return download_nearest_scan(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type == "mrms":
+        return download_nearest_mrms(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    raise NotImplementedError(
+        f"Raw retrieval is not implemented for source type "
+        f"{source_config.source_type!r}."
+    )
+
+
+def _selected_sources(
+    pipeline_config: ObservationPipelineConfig,
+    source_ids: Sequence[str] | None,
+) -> tuple[ObservationSourceConfig, ...]:
+    """Resolve explicit source IDs or all enabled sources in config order."""
+    if source_ids is None:
+        return pipeline_config.enabled_sources
+    return tuple(pipeline_config.get_source(source_id) for source_id in source_ids)
+
+
 def download_observations(
     inittime: str,
     *,
-    source_id: str = "goes_abi",
+    source_ids: Sequence[str] | None = None,
     base_dir: str | Path = ".",
     config_path: str | Path = DEFAULT_OBSERVATION_CONFIG,
-):
-    """Download the configured raw observation nearest to an analysis time."""
+) -> dict[str, object]:
+    """Download selected sources, or every enabled source by default."""
     analysis_time, year, month, day, hour = utils.validate_datetime(inittime)
     pipeline_config = ObservationPipelineConfig.load_json(config_path)
-    source_config = pipeline_config.get_source(source_id)
     output_directory = Path(base_dir) / f"{year}{month}{day}" / hour
-    if source_config.source_type == "goes_abi":
-        asset = download_nearest_scan(
-            analysis_time,
-            output_directory,
-            source_config,
+    selected_sources = _selected_sources(pipeline_config, source_ids)
+    if not selected_sources:
+        LOGGER.warning("No observation sources are enabled or selected.")
+        return {}
+
+    assets = {}
+    for source_config in selected_sources:
+        LOGGER.info(
+            "Downloading %s observation for %s",
+            source_config.source_id,
+            analysis_time.isoformat(),
         )
-    elif source_config.source_type == "mrms":
-        asset = download_nearest_mrms(
-            analysis_time,
-            output_directory,
-            source_config,
+        try:
+            asset = _download_source(
+                analysis_time, output_directory, source_config
+            )
+        except Exception:
+            if source_config.required or source_ids is not None:
+                raise
+            LOGGER.warning(
+                "Skipping optional observation source %s after retrieval failed.",
+                source_config.source_id,
+                exc_info=True,
+            )
+            continue
+        assets[source_config.source_id] = asset
+        LOGGER.info(
+            "%s observation available at %s",
+            source_config.source_id,
+            asset.path,
         )
-    else:
-        raise NotImplementedError(
-            f"Raw retrieval is not implemented for source type "
-            f"{source_config.source_type!r}."
-        )
-    LOGGER.info("%s observation available at %s", source_id, asset.path)
-    return asset
+    return assets
 
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Download the nearest configured observation for data assimilation."
+        description="Download configured observations for data assimilation."
     )
     parser.add_argument(
         "inittime",
@@ -59,8 +106,12 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--source",
-        default="goes_abi",
-        help="Observation source ID from the configuration.",
+        action="append",
+        dest="sources",
+        help=(
+            "Observation source ID from the configuration. May be repeated. "
+            "By default, every enabled source is downloaded."
+        ),
     )
     parser.add_argument(
         "--base_dir",
@@ -85,7 +136,7 @@ def main() -> None:
     setup_logging(args.log_level)
     download_observations(
         args.inittime,
-        source_id=args.source,
+        source_ids=args.sources,
         base_dir=args.base_dir,
         config_path=args.config,
     )

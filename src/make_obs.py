@@ -6,8 +6,13 @@ from __future__ import annotations
 import argparse
 import logging
 from pathlib import Path
+from typing import Sequence
 
-from observations import DEFAULT_OBSERVATION_CONFIG, ObservationPipelineConfig
+from observations import (
+    DEFAULT_OBSERVATION_CONFIG,
+    ObservationPipelineConfig,
+    ObservationSourceConfig,
+)
 from observations.sources import (
     GoesScanAsset,
     MrmsAsset,
@@ -26,27 +31,28 @@ from utils import setup_logging
 LOGGER = logging.getLogger(__name__)
 
 
-def prepare_observations(
-    normalization_file: str | Path,
-    inittime: str,
-    *,
-    hrrr_grid_file: str | Path,
-    source_id: str = "goes_abi",
-    base_dir: str | Path = ".",
-    output_dir: str | Path = ".",
-    config_path: str | Path = DEFAULT_OBSERVATION_CONFIG,
-    raw_file: str | Path | None = None,
-    weights_file: str | Path | None = None,
-) -> Path:
-    """Prepare a configured observation source on the HRRR grid."""
-    analysis_time, year, month, day, hour = utils.validate_datetime(inittime)
-    pipeline_config = ObservationPipelineConfig.load_json(config_path)
-    source_config = pipeline_config.get_source(source_id)
-    input_directory = Path(base_dir) / f"{year}{month}{day}" / hour
-    prepared_directory = Path(output_dir) / f"{year}{month}{day}" / hour
-    prepared_directory.mkdir(parents=True, exist_ok=True)
-    output_path = prepared_directory / f"{source_id}_obs.npz"
+def _selected_sources(
+    pipeline_config: ObservationPipelineConfig,
+    source_ids: Sequence[str] | None,
+) -> tuple[ObservationSourceConfig, ...]:
+    """Resolve explicit source IDs or all enabled sources in config order."""
+    if source_ids is None:
+        return pipeline_config.enabled_sources
+    return tuple(pipeline_config.get_source(source_id) for source_id in source_ids)
 
+
+def _prepare_source(
+    *,
+    source_config: ObservationSourceConfig,
+    analysis_time,
+    input_directory: Path,
+    output_path: Path,
+    hrrr_grid_file: str | Path,
+    normalization_file: str | Path,
+    raw_file: str | Path | None,
+    weights_file: str | Path | None,
+) -> None:
+    """Prepare one configured source on the HRRR grid."""
     if source_config.source_type == "goes_abi":
         if raw_file is None:
             asset = find_local_scan(input_directory, analysis_time, source_config)
@@ -67,7 +73,9 @@ def prepare_observations(
             config=source_config,
             weights_path=weights_file,
         )
-    elif source_config.source_type == "mrms":
+        return
+
+    if source_config.source_type == "mrms":
         if raw_file is None:
             mrms_asset = find_local_mrms(
                 input_directory, analysis_time, source_config
@@ -94,13 +102,79 @@ def prepare_observations(
             config=source_config,
             weights_path=weights_file,
         )
-    else:
-        raise NotImplementedError(
-            f"Preparation is not implemented for source type "
-            f"{source_config.source_type!r}."
+        return
+
+    raise NotImplementedError(
+        f"Preparation is not implemented for source type "
+        f"{source_config.source_type!r}."
+    )
+
+
+def prepare_observations(
+    normalization_file: str | Path,
+    inittime: str,
+    *,
+    hrrr_grid_file: str | Path,
+    source_ids: Sequence[str] | None = None,
+    base_dir: str | Path = ".",
+    output_dir: str | Path = ".",
+    config_path: str | Path = DEFAULT_OBSERVATION_CONFIG,
+    raw_file: str | Path | None = None,
+    weights_file: str | Path | None = None,
+) -> dict[str, Path]:
+    """Prepare selected sources, or every enabled source by default."""
+    analysis_time, year, month, day, hour = utils.validate_datetime(inittime)
+    pipeline_config = ObservationPipelineConfig.load_json(config_path)
+    selected_sources = _selected_sources(pipeline_config, source_ids)
+    if not selected_sources:
+        LOGGER.warning("No observation sources are enabled or selected.")
+        return {}
+    if len(selected_sources) != 1 and (
+        raw_file is not None or weights_file is not None
+    ):
+        raise ValueError(
+            "--raw_file and --weights_file require exactly one selected source."
         )
-    LOGGER.info("Prepared observations available at %s", output_path)
-    return output_path
+
+    input_directory = Path(base_dir) / f"{year}{month}{day}" / hour
+    prepared_directory = Path(output_dir) / f"{year}{month}{day}" / hour
+    prepared_directory.mkdir(parents=True, exist_ok=True)
+
+    output_paths = {}
+    for source_config in selected_sources:
+        LOGGER.info(
+            "Preparing %s observation for %s",
+            source_config.source_id,
+            analysis_time.isoformat(),
+        )
+        output_path = prepared_directory / f"{source_config.source_id}_obs.npz"
+        try:
+            _prepare_source(
+                source_config=source_config,
+                analysis_time=analysis_time,
+                input_directory=input_directory,
+                output_path=output_path,
+                hrrr_grid_file=hrrr_grid_file,
+                normalization_file=normalization_file,
+                raw_file=raw_file,
+                weights_file=weights_file,
+            )
+        except Exception:
+            if source_config.required or source_ids is not None:
+                raise
+            LOGGER.warning(
+                "Skipping optional observation source %s after preparation failed.",
+                source_config.source_id,
+                exc_info=True,
+            )
+            continue
+        output_paths[source_config.source_id] = output_path
+        LOGGER.info(
+            "%s prepared observations available at %s",
+            source_config.source_id,
+            output_path,
+        )
+    return output_paths
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -119,8 +193,12 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--source",
-        default="goes_abi",
-        help="Observation source ID from the configuration.",
+        action="append",
+        dest="sources",
+        help=(
+            "Observation source ID from the configuration. May be repeated. "
+            "By default, every enabled source is prepared."
+        ),
     )
     parser.add_argument(
         "--base_dir",
@@ -162,7 +240,7 @@ def main() -> None:
         args.norm_file,
         args.inittime,
         hrrr_grid_file=args.hrrr_grid_file,
-        source_id=args.source,
+        source_ids=args.sources,
         base_dir=args.base_dir,
         output_dir=args.output_dir,
         config_path=args.config,
