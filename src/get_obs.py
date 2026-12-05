@@ -14,8 +14,23 @@ from observations import (
     ObservationSourceConfig,
 )
 from observations.sources import (
+    AscatAvailabilityError,
+    GoesWindsAvailabilityError,
+    MadisAcarsAvailabilityError,
+    MadisProfilerAvailabilityError,
+    MadisMaritimeAvailabilityError,
     MetarAvailabilityError,
+    MadisRadiosondeAvailabilityError,
+    download_madis_acars,
+    download_madis_profiler,
+    download_madis_maritime,
+    download_ascat_observations,
     download_metar_reports,
+    download_goes_winds,
+    download_madis_radiosondes,
+    download_madis_mesonet,
+    download_ndbc_observations,
+    download_nexrad_vwp,
     download_nearest_mrms,
     download_nearest_scan,
 )
@@ -34,6 +49,12 @@ def _download_source(analysis_time, output_directory, source_config):
             output_directory,
             source_config,
         )
+    if source_config.source_type == "goes_winds":
+        return download_goes_winds(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
     if source_config.source_type == "mrms":
         return download_nearest_mrms(
             analysis_time,
@@ -42,6 +63,54 @@ def _download_source(analysis_time, output_directory, source_config):
         )
     if source_config.source_type == "awc_metar":
         return download_metar_reports(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type == "madis_raob":
+        return download_madis_radiosondes(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type == "madis_mesonet":
+        return download_madis_mesonet(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type == "madis_acars":
+        return download_madis_acars(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type == "madis_profiler":
+        return download_madis_profiler(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type == "madis_maritime":
+        return download_madis_maritime(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type == "ascat":
+        return download_ascat_observations(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type in {"ndbc", "ndbc_buoy"}:
+        return download_ndbc_observations(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type in {"nexrad_vwp", "nexrad_vad"}:
+        return download_nexrad_vwp(
             analysis_time,
             output_directory,
             source_config,
@@ -92,7 +161,18 @@ def download_observations(
         except Exception as exc:
             if source_config.required or source_ids is not None:
                 raise
-            if isinstance(exc, MetarAvailabilityError):
+            if isinstance(
+                exc,
+                (
+                    MetarAvailabilityError,
+                    MadisRadiosondeAvailabilityError,
+                    MadisAcarsAvailabilityError,
+                    MadisProfilerAvailabilityError,
+                    MadisMaritimeAvailabilityError,
+                    AscatAvailabilityError,
+                    GoesWindsAvailabilityError,
+                ),
+            ):
                 LOGGER.warning(
                     "Skipping optional observation source %s: %s",
                     source_config.source_id,

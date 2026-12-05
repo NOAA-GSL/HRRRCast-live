@@ -96,6 +96,319 @@
         "request_timeout_seconds": 60,
         "grid_id": "hrrr-conus"
       }
+    },
+    {
+      "source_id": "madis_radiosonde",
+      "source_type": "madis_raob",
+      "representation": "point",
+      "enabled": true,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 120,
+        "after_minutes": 0
+      },
+      "options": {
+        "endpoint": "https://madis-data.ncep.noaa.gov",
+        "archive_root": "/madisPublic1/data/archive",
+        "dataset_path": "point/raob/netcdf",
+        "variables": ["UGRD", "VGRD", "TMP", "HGT", "SPFH"],
+        "pressure_levels_hpa": [200, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 825, 850, 875, 900, 925, 950, 975, 1000],
+        "maximum_interpolation_gap_hpa": 100,
+        "error_stddevs": {
+          "UGRD": 3.0,
+          "VGRD": 3.0,
+          "TMP": 1.0,
+          "HGT": 12.0,
+          "SPFH": 0.001
+        },
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 60,
+        "username_env": "MADIS_USERNAME",
+        "password_env": "MADIS_PASSWORD",
+        "grid_id": "hrrr-conus"
+      }
+    },
+    {
+      "source_id": "madis_mesonet",
+      "source_type": "madis_mesonet",
+      "representation": "point",
+      "enabled": true,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 75,
+        "after_minutes": 0
+      },
+      "options": {
+        "endpoint": "https://madis-data.ncep.noaa.gov",
+        "archive_root": "/madisPublic1/data/archive",
+        "dataset_path": "LDAD/mesonet/netCDF",
+        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
+        "channel_indices": {
+          "MSLMA": 121,
+          "T2M": 123,
+          "UGRD10M": 124,
+          "VGRD10M": 125,
+          "D2M": 128
+        },
+        "error_stddevs": {
+          "T2M": 1.2,
+          "D2M": 1.8,
+          "UGRD10M": 2.5,
+          "VGRD10M": 2.5,
+          "MSLMA": 180.0
+        },
+        "require_received_time": true,
+        "allow_restricted_data": false,
+        "surface_level": 20.0,
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 60,
+        "username_env": "MADIS_USERNAME",
+        "password_env": "MADIS_PASSWORD",
+        "grid_id": "hrrr-conus"
+      }
+    },
+    {
+      "source_id": "madis_acars",
+      "source_type": "madis_acars",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 90,
+        "after_minutes": 0
+      },
+      "options": {
+        "endpoint": "https://madis-data.ncep.noaa.gov",
+        "archive_root": "/madisPublic1/data/archive",
+        "dataset_path": "point/acars/netcdf",
+        "variables": ["UGRD", "VGRD", "TMP", "SPFH"],
+        "pressure_levels_hpa": [200, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 825, 850, 875, 900, 925, 950, 975, 1000],
+        "maximum_log_pressure_distance": 0.06,
+        "maximum_pressure_difference_hpa": 35.0,
+        "error_stddevs": {
+          "UGRD": 3.0,
+          "VGRD": 3.0,
+          "TMP": 1.0,
+          "SPFH": 0.001
+        },
+        "require_received_time": true,
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 60,
+        "username_env": "MADIS_USERNAME",
+        "password_env": "MADIS_PASSWORD",
+        "grid_id": "hrrr-conus",
+        "availability_note": "Disabled by default because archival coverage/public access can vary by period. Enable explicitly when ACARS archive access is confirmed."
+      }
+    },
+    {
+      "source_id": "ndbc",
+      "source_type": "ndbc",
+      "representation": "point",
+      "enabled": true,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 75,
+        "after_minutes": 0
+      },
+      "options": {
+        "station_list_endpoint": "https://www.ndbc.noaa.gov/activestations.xml",
+        "endpoint": "https://www.ndbc.noaa.gov/data/realtime2",
+        "bbox": [20.0, -130.0, 55.0, -60.0],
+        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
+        "channel_indices": {
+          "MSLMA": 121,
+          "T2M": 123,
+          "UGRD10M": 124,
+          "VGRD10M": 125,
+          "D2M": 128
+        },
+        "error_stddevs": {
+          "MSLMA": 150.0,
+          "T2M": 1.2,
+          "D2M": 1.8,
+          "UGRD10M": 2.5,
+          "VGRD10M": 2.5
+        },
+        "surface_level": 20.0,
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 30,
+        "grid_id": "hrrr-conus"
+      }
+    },
+    {
+      "source_id": "nexrad_vwp",
+      "source_type": "nexrad_vwp",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 30,
+        "after_minutes": 0
+      },
+      "options": {
+        "radar_ids": ["KABR", "KAMA", "KATL", "KBOU", "KBUF", "KBYX", "KDGX", "KDVN", "KEWX", "KGRR", "KJAX", "KLWX", "KMPX", "KOKX", "KRTX", "KSLC", "KTLX"],
+        "variables": ["UGRD", "VGRD"],
+        "pressure_levels_hpa": [200, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 825, 850, 875, 900, 925, 950, 975, 1000],
+        "model_level_heights_msl_m": [11784, 9164, 8118, 7185, 6344, 5574, 4865, 4207, 3591, 3012, 2465, 1949, 1701, 1457, 1215, 988, 762, 540, 322, 111],
+        "native_altitude_reference": "msl",
+        "maximum_height_difference_m": 300,
+        "maximum_rms_knots": 8,
+        "include_rms_in_variance": true,
+        "error_stddevs": {
+          "UGRD": 3.0,
+          "VGRD": 3.0
+        },
+        "availability_cutoff_minutes_before_analysis": 0,
+        "require_publication_time": true,
+        "allow_partial_radars": true,
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "grid_id": "hrrr-conus"
+      }
+    },
+    {
+      "source_id": "madis_maritime",
+      "source_type": "madis_maritime",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 75,
+        "after_minutes": 0
+      },
+      "options": {
+        "endpoint": "https://madis-data.ncep.noaa.gov",
+        "archive_root": "/madisPublic1/data/archive",
+        "dataset_path": "point/maritime/netcdf",
+        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
+        "channel_indices": {
+          "MSLMA": 121,
+          "T2M": 123,
+          "UGRD10M": 124,
+          "VGRD10M": 125,
+          "D2M": 128
+        },
+        "error_stddevs": {
+          "MSLMA": 150.0,
+          "T2M": 1.2,
+          "D2M": 1.8,
+          "UGRD10M": 2.5,
+          "VGRD10M": 2.5
+        },
+        "surface_level": 20.0,
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 60,
+        "grid_id": "hrrr-conus",
+        "duplication_note": "Disabled by default because reports can overlap NDBC; enable with cross-source duplicate handling."
+      }
+    },
+    {
+      "source_id": "madis_profiler",
+      "source_type": "madis_profiler",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 60,
+        "after_minutes": 0
+      },
+      "options": {
+        "endpoint": "https://madis-data.ncep.noaa.gov",
+        "archive_root": "/madisPublic1/data/archive",
+        "dataset_path": "LDAD/profiler/netCDF",
+        "variables": ["UGRD", "VGRD"],
+        "pressure_levels_hpa": [200, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 825, 850, 875, 900, 925, 950, 975, 1000],
+        "model_level_heights_msl_m": [11784, 9164, 8118, 7185, 6344, 5574, 4865, 4207, 3591, 3012, 2465, 1949, 1701, 1457, 1215, 988, 762, 540, 322, 111],
+        "native_altitude_reference": "agl_plus_station_elevation_to_msl",
+        "maximum_height_difference_m": 300,
+        "error_stddevs": {
+          "UGRD": 3.0,
+          "VGRD": 3.0
+        },
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 60,
+        "grid_id": "hrrr-conus"
+      }
+    },
+    {
+      "source_id": "ascat",
+      "source_type": "ascat",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 180,
+        "after_minutes": 0
+      },
+      "options": {
+        "cmr_endpoint": "https://cmr.earthdata.nasa.gov/search/granules.json",
+        "short_names": ["ASCATB-L2-25km", "ASCATC-L2-25km"],
+        "bounding_box": [-130, 20, -60, 55],
+        "token_env": "EARTHDATA_TOKEN",
+        "variables": ["UGRD10M", "VGRD10M"],
+        "channel_indices": {
+          "UGRD10M": 124,
+          "VGRD10M": 125
+        },
+        "direction_convention": "oceanographic_to_degrees_true",
+        "quality_reject_mask": 7856832,
+        "quality_required": true,
+        "thinning_stride": 1,
+        "error_stddevs": {
+          "UGRD10M": 2.5,
+          "VGRD10M": 2.5
+        },
+        "surface_level": 20.0,
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 120,
+        "grid_id": "hrrr-conus"
+      }
+    },
+    {
+      "source_id": "goes_winds",
+      "source_type": "goes_winds",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 90,
+        "after_minutes": 0
+      },
+      "options": {
+        "product": "ABI-L2-DMWF",
+        "sector": "east",
+        "bands": [2, 7, 8, 9, 10, 14],
+        "allow_partial_bands": false,
+        "variables": ["UGRD", "VGRD"],
+        "pressure_levels_hpa": [200, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 825, 850, 875, 900, 925, 950, 975, 1000],
+        "minimum_pressure_hpa": 100,
+        "maximum_pressure_hpa": 1100,
+        "maximum_pressure_difference_hpa": 35,
+        "error_stddevs": {
+          "UGRD": 4.0,
+          "VGRD": 4.0
+        },
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "grid_id": "hrrr-conus",
+        "availability_note": "Disabled by default pending innovation-based error calibration and duplicate-density thinning. Uses only DQF=0 full-disk GOES-R ABI Derived Motion Winds."
+      }
     }
   ]
 }

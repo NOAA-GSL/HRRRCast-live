@@ -14,15 +14,42 @@ from observations import (
     ObservationSourceConfig,
 )
 from observations.sources import (
+    ascat_asset_from_path,
     GoesScanAsset,
+    find_local_goes_winds,
     MrmsAsset,
+    find_local_madis_acars,
+    find_local_madis_profiler,
+    find_local_madis_maritime,
+    find_local_ascat_observations,
+    find_local_madis_radiosondes,
+    find_local_madis_mesonet,
+    find_local_ndbc_observations,
+    find_local_vwp,
     find_local_metar,
     find_local_mrms,
     find_local_scan,
     metar_asset_from_path,
+    goes_winds_asset_from_path,
+    madis_radiosonde_asset_from_path,
+    madis_mesonet_asset_from_path,
+    madis_acars_asset_from_path,
+    madis_profiler_asset_from_path,
+    madis_maritime_asset_from_path,
+    ndbc_asset_from_path,
+    vwp_asset_from_path,
     mrms_time_from_path,
     prepare_goes_observations,
+    prepare_goes_winds_observations,
     prepare_metar_observations,
+    prepare_madis_radiosonde_observations,
+    prepare_madis_mesonet_observations,
+    prepare_madis_acars_observations,
+    prepare_madis_profiler_observations,
+    prepare_madis_maritime_observations,
+    prepare_ascat_observations,
+    prepare_ndbc_observations,
+    prepare_nexrad_vwp_observations,
     prepare_mrms_observations,
     satellite_from_path,
     scan_start_from_path,
@@ -78,6 +105,22 @@ def _prepare_source(
         )
         return
 
+    if source_config.source_type == "goes_winds":
+        asset = (
+            find_local_goes_winds(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else goes_winds_asset_from_path(raw_file)
+        )
+        prepare_goes_winds_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+        )
+        return
+
     if source_config.source_type == "mrms":
         if raw_file is None:
             mrms_asset = find_local_mrms(
@@ -114,6 +157,136 @@ def _prepare_source(
             else metar_asset_from_path(raw_file)
         )
         prepare_metar_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+        )
+        return
+
+    if source_config.source_type == "madis_raob":
+        asset = (
+            find_local_madis_radiosondes(
+                input_directory, analysis_time, source_config
+            )
+            if raw_file is None
+            else madis_radiosonde_asset_from_path(raw_file)
+        )
+        prepare_madis_radiosonde_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+        )
+        return
+
+    if source_config.source_type == "madis_mesonet":
+        asset = (
+            find_local_madis_mesonet(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else madis_mesonet_asset_from_path(raw_file)
+        )
+        prepare_madis_mesonet_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+        )
+        return
+
+    if source_config.source_type == "madis_acars":
+        asset = (
+            find_local_madis_acars(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else madis_acars_asset_from_path(raw_file)
+        )
+        prepare_madis_acars_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+        )
+        return
+
+    if source_config.source_type == "madis_profiler":
+        asset = (
+            find_local_madis_profiler(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else madis_profiler_asset_from_path(raw_file)
+        )
+        prepare_madis_profiler_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+        )
+        return
+
+    if source_config.source_type == "madis_maritime":
+        asset = (
+            find_local_madis_maritime(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else madis_maritime_asset_from_path(raw_file)
+        )
+        prepare_madis_maritime_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+        )
+        return
+
+    if source_config.source_type == "ascat":
+        asset = (
+            find_local_ascat_observations(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else ascat_asset_from_path(raw_file)
+        )
+        prepare_ascat_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+        )
+        return
+
+    if source_config.source_type in {"ndbc", "ndbc_buoy"}:
+        asset = (
+            find_local_ndbc_observations(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else ndbc_asset_from_path(raw_file)
+        )
+        prepare_ndbc_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+        )
+        return
+
+    if source_config.source_type in {"nexrad_vwp", "nexrad_vad"}:
+        asset = (
+            find_local_vwp(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else vwp_asset_from_path(raw_file)
+        )
+        prepare_nexrad_vwp_observations(
             asset=asset,
             analysis_time=analysis_time,
             hrrr_grid_path=hrrr_grid_file,

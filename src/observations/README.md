@@ -1,0 +1,618 @@
+# Observation Processing
+
+This directory defines the configuration and on-disk contracts used to bring observations into HRRRCast data assimilation (DA). The current implementation supports:
+
+- **GOES ABI dense observations** through a complete download, regrid, normalize, serialize, and forecast-loading path.
+- **MRMS dense composite reflectivity** through a complete low-latency download, quality pairing, regrid, normalize, serialize, and forecast-loading path.
+- **NOAA AWC METAR point observations** through decoded-JSON retrieval, causal report selection, HRRR grid mapping, normalization, serialization, and forecast loading.
+- **NOAA MADIS radiosonde point observations** through public hourly archive retrieval, MADIS QC filtering, pressure-level interpolation, normalization, serialization, and forecast loading.
+- **NOAA MADIS mesonet point observations** with restriction-aware filtering and receipt-time causality when available.
+- **NOAA NDBC maritime point observations** from public active-station and real-time standard-meteorological feeds.
+- **MADIS archived ACARS point observations** as an access-dependent, disabled-by-default source.
+- **NEXRAD Level III VAD/VWP winds** through public native-product retrieval, Product 48 decoding, fit-residual QC, explicit height mapping, normalization, and serialization.
+- **MADIS integrated profiler winds** through public hourly archive retrieval, MADIS QC, explicit AGL-to-MSL height mapping, normalization, and serialization.
+- **ASCAT ocean-surface winds** through NASA Earthdata CMR discovery, authenticated PO.DAAC NetCDF retrieval, quality filtering, and 10 m U/V preparation.
+- **MADIS maritime observations** from public fixed, drifting, and ship reports with receipt-time causality and surface-channel preparation.
+- **GOES-R ABI Derived Motion Winds point observations** from the public full-disk `ABI-L2-DMWF` archive, disabled by default pending error calibration.
+- **Canonical point and dense observation contracts** for source preparation and forecast adapters. GOES ABI and MRMS use the dense contract; all other listed sources use the point contract.
+
+## Pipeline at a glance
+
+```text
+src/observations/default_config.json
+                    |
+                    v
+                    src/get_obs.py
+                    / \
+                   v   v
+        dense source assets   point source assets
+          (GOES and MRMS)     (METAR, MADIS, NDBC, etc.)
+                   \   /
+                    v v
+              src/make_obs.py <--- normalization statistics + HRRR grid
+                    |
+                    v
+                   <source_id>_obs.npz (canonical dense or point archive)
+                    |
+                    v
+                src/fcst.py
+              /       |       \
+             v        v        v
+ GOES prior input  point operators  masked MRMS REFC gradient
+              \       |       /
+               \      v      /
+              score-based DA / forecast
+```
+
+The retrieval and preparation CLIs dispatch every source type in the default catalog, including `goes_winds`, `madis_mesonet`, `madis_acars`, `madis_profiler`, `madis_maritime`, `ascat`, `ndbc`, and `nexrad_vwp`. With no `--source` argument, they process every enabled source in configuration order. Repeat `--source` to select one or more source IDs explicitly. Each prepared source writes one self-describing canonical archive named `<source_id>_obs.npz`.
+
+## Directory and file responsibilities
+
+| File | Responsibility |
+| --- | --- |
+| `config.py` | Validated dataclasses for assimilation windows, individual sources, and the complete pipeline configuration. |
+| `default_config.json` | Default source catalog. Dense GOES/MRMS and point METAR, MADIS radiosonde, MADIS mesonet, and NDBC are enabled. |
+| `schema.py` | Canonical metadata, point, and dense observation objects plus versioned compressed-NPZ serialization. |
+| `grids.py` | Shared HRRR grid loading, point latitude/longitude to fractional `(y, x)` conversion, longitude normalization, and xESMF dense-regridding helpers. |
+| `sources/goes.py` | GOES scan discovery/download, geolocation, HRRR regridding, normalization, and dense NPZ creation. |
+| `sources/mrms.py` | MRMS reflectivity/RQI discovery and download, sentinel handling, HRRR regridding, quality-aware variance, and dense NPZ creation. |
+| `sources/metar.py` | NOAA AWC JSON retrieval, receipt-time-aware selection, unit conversion, fractional-HRRR coordinate assignment, normalization, and point NPZ creation. |
+| `sources/madis_raob.py` | NOAA MADIS hourly radiosonde retrieval, gzip/NetCDF validation, QC, pressure interpolation, normalization, and point NPZ creation. |
+| `sources/madis_mesonet.py` | MADIS integrated-mesonet retrieval, restrictions, receipt-time/QC filtering, and surface point preparation. |
+| `sources/ndbc.py` | NDBC station discovery, real-time text parsing, causal selection, and maritime surface point preparation. |
+| `sources/nexrad_vwp.py` | NEXRAD Level III VAD/VWP discovery, download, Product 48 tabular decoding, RMS QC, explicit vertical mapping, and U/V point preparation. |
+| `sources/madis_profiler.py` | MADIS profiler retrieval, component QC, explicit model-height mapping, and pressure-channel U/V preparation. |
+| `sources/ascat.py` | PO.DAAC ASCAT CMR discovery, Earthdata download, quality filtering, and surface U/V point preparation. |
+| `sources/madis_maritime.py` | Public MADIS fixed/moving maritime retrieval, receipt-time filtering, QC, and surface point preparation. |
+| `sources/madis_acars.py` | MADIS archived aircraft report retrieval and pressure-level wind/temperature/moisture preparation. |
+| `sources/goes_winds.py` | GOES-R full-disk Derived Motion Winds discovery, multi-band download, DQF filtering, pressure mapping, and U/V point preparation. |
+| `sources/__init__.py` | Public exports for source-specific implementations. |
+| `__init__.py` | Public configuration, schema, and shared grid-operation exports. |
+| `../get_obs.py` | Raw-observation retrieval CLI and source-type dispatcher. |
+| `../make_obs.py` | Observation preparation CLI and source-type dispatcher. |
+| `../fcst.py` | Loads enabled observations and connects them to DA. |
+| `../score_based_da.py` | Builds point observation operators and computes masked dense GOES/MRMS clean-state gradients before the denoiser VJP. |
+| `../tests/test_observations.py` | Unit tests for configuration, schemas, scan selection, and GOES geolocation helpers. |
+| `../tests/test_observation_pipeline_cli.py` | Tests default all-enabled processing, explicit source selection, and per-source prepared output paths. |
+| `../tests/test_dense_guidance.py` | Focused TensorFlow tests for masked dense gradients and MRMS channel targeting. |
+
+## Configuration
+
+`ObservationPipelineConfig` loads a versioned JSON object containing a list of `ObservationSourceConfig` entries. Source IDs must be unique.
+
+```json
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "source_id": "goes_abi",
+      "source_type": "goes_abi",
+      "representation": "dense",
+      "enabled": true,
+      "required": false,
+      "default_variance": 0.2,
+      "assimilation_window": {
+        "before_minutes": 15,
+        "after_minutes": 15
+      },
+      "options": {}
+    }
+  ]
+}
+```
+
+### Common source fields
+
+| Field | Meaning |
+| --- | --- |
+| `source_id` | Unique logical name. It is also used in prepared filenames such as `<source_id>_obs.npz`. |
+| `source_type` | Selects the source implementation. The CLIs implement `goes_abi`, `goes_winds`, `mrms`, `awc_metar`, `madis_raob`, `madis_mesonet`, `madis_acars`, `madis_profiler`, `madis_maritime`, `ascat`, `ndbc`, and `nexrad_vwp`. The aliases `ndbc_buoy` and `nexrad_vad` are also accepted by the dispatchers. |
+| `representation` | Either `dense` for a gridded field or `point` for sparse observations. |
+| `enabled` | Whether the source is processed by default and considered by the forecast. Use one or more `--source` arguments to override the default CLI selection. |
+| `required` | If true, missing prepared data causes DA to fail. If false, the source is skipped with a warning. |
+| `default_variance` | Optional positive observation-error **variance**, in the same normalized/model space as the prepared values. Source preparation may store spatially varying variances instead. |
+| `assimilation_window` | Allowed minutes before and after analysis time. MRMS defaults to a strictly pre-analysis window. |
+| `options` | Source-specific, JSON-serializable settings. |
+
+Validation rejects unsupported schema versions, duplicate IDs, negative windows, non-positive variances, and non-JSON-serializable options.
+
+### GOES options
+
+The default GOES entry uses:
+
+- ABI bands 7 through 16, in that exact order.
+- Product `ABI-L2-MCMIPC`.
+- The nearest scan in the assimilation window.
+- The operational east satellite unless `options.satellite` explicitly sets GOES 16, 17, 18, or 19.
+- Bilinear xESMF regridding to grid ID `hrrr-conus`.
+- Three download attempts with a five-second delay.
+- One normalization-statistics variable per ABI band.
+
+The `selection` option documents the intended policy, but scan discovery currently always uses nearest-time selection.
+
+### MRMS options
+
+The default MRMS entry uses:
+
+- `MergedReflectivityQCComposite_00.50` composite reflectivity.
+- `RadarQualityIndex_00.00` (RQI) quality when a matching product is available.
+- A 15-minute lookback and zero minutes after analysis time.
+- An analysis-time availability cutoff. Objects whose publication metadata is later than the cutoff are rejected during retrospective replay.
+- Nearest-neighbor regridding to preserve reflectivity extrema and coverage boundaries.
+- `-99 dBZ` as valid radar coverage with no echo, converted to `clear_air_floor_dbz` before normalization.
+- `-999` as missing/no usable coverage, excluded by `valid_mask`.
+- A minimum RQI threshold and inverse-quality variance inflation.
+- Deterministic clear-air thinning. Echo cells are retained; highly correlated no-echo cells are retained every `clear_air_stride` cells.
+
+RQI is optional by default for operational robustness. If it is absent, metadata identifies the fallback and `default_quality` is used. Set `quality_required` to true to fail instead.
+
+## Canonical prepared-observation contracts
+
+All canonical archives have `schema_version`, `kind`, and JSON metadata fields. Loading uses `allow_pickle=False` and rejects the wrong kind or schema version.
+
+### Shared metadata
+
+`ObservationMetadata` records:
+
+- `source_id`
+- `analysis_time`
+- `observation_time`
+- `grid_id`
+- `normalized`
+- source-specific, JSON-serializable `attributes`
+
+Naive datetimes are interpreted as UTC when serialized. Prepared observations used by the forecast must be in normalized model space; variances must be in that same space.
+
+### Dense observations
+
+`DenseObservationSet` stores:
+
+- `values`: float32 `(batch, y, x, channels)`
+- `variances`: scalar, per-channel, or another shape broadcastable to `values`
+- `valid_mask`: boolean and broadcastable to `values`; GOES uses `(batch, y, x, 1)`
+- optional `latitudes` and `longitudes`: matching `(y, x)` arrays
+- optional `quality`: scalar, per-channel, or broadcastable to `values`, bounded by `[0, 1]`
+- optional `observation_age_minutes`: scalar or broadcastable to `values`
+
+Values and variances must be finite at valid pixels, and valid-pixel variances must be positive. Invalid values may be NaN. The GOES forecast adapter replaces invalid values with zero before passing guidance to the model.
+
+### Point observations
+
+`PointObservationSet` groups arrays by model-state channel:
+
+- `locations[channel]`: `(observations, 3)` fractional model-grid coordinates `(y, x, level)`
+- `values[channel]`: `(batch, observations)`
+- `variances[channel]`: broadcastable to `(batch, observations)`
+
+Channel indices must be non-negative integers. Every channel must have matching locations, values, and positive variances, and all channels must share a batch size.
+
+METAR, MADIS radiosonde, MADIS mesonet, and NDBC are canonical point sources enabled by default. The forecast generically loads `<source_id>_obs.npz` for every enabled point source, validates its source ID, analysis time, normalization flag, channels, and batch size, then merges locations, values, and stored per-observation variances before constructing the selected observation operator (`index`, `interp`, or `neighborhood`) and corresponding adjoint.
+
+## NOAA AWC METAR processing
+
+### 1. Retrieval and causal report selection
+
+`download_metar_reports()` uses two providers. Analyses inside the most recent 30 days query the public NOAA Aviation Weather Center Data API at `https://aviationweather.gov/api/data/metar` with decoded JSON output. Older analyses automatically query the Iowa Environmental Mesonet (IEM) ASOS archive at `https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py`. IEM aggregates historical ASOS/AWOS observations from sources including Unidata IDD, NOAA NCEI ISD, and NOAA MADIS. Both requests cover the assimilation window and configured geographic bounding box, and their decoded response and provenance are atomically cached as:
+
+```text
+<base_dir>/<YYYYMMDD>/<HH>/awc_metar_<YYYYMMDDTHHMMSSZ>.json
+```
+
+For AWC, preparation requires both the METAR observation time (`obsTime`) and, by default, the AWC receipt time (`receiptTime`). A report is eligible only when its observation time is inside the configured window and its receipt time is no later than the end of that window. The newest eligible report per station is retained. This prevents retrospective assimilation from using an AWC report that had not arrived by the operational cutoff.
+
+The AWC Data API retains only the previous 30 days. When an uncached analysis falls outside that window and `historical_fallback_enabled` is true, retrieval uses the IEM archive instead of retrying AWC. IEM's API permits an all-station request of up to 24 hours, so the configured assimilation window must remain below that limit. IEM does not preserve the original feed receipt timestamp; historical reports use observation time as an estimated receipt time and record that limitation in the cache and prepared metadata. This is suitable for retrospective experiments but cannot provide the same report-arrival causality guarantee as AWC. Existing cached responses remain usable regardless of age.
+
+### 2. Point preparation
+
+`prepare_metar_observations()`:
+
+1. Converts temperature and dewpoint from Celsius to kelvin.
+2. Converts wind speed from knots and meteorological direction into eastward/northward metres per second. Variable-direction winds are omitted; calm winds remain zero.
+3. Uses reported `slp` for `MSLMA`, converted from hPa to Pa. Altimeter setting is never substituted for sea-level pressure.
+4. Projects station latitude/longitude directly into HRRR's Lambert conformal coordinate system and converts projected distance to fractional `(y, x)` grid coordinates. Stations outside the rectangular HRRR domain are rejected; coordinates inside the domain are not rounded or snapped to grid points.
+5. Normalizes `T2M`, `D2M`, `UGRD10M`, `VGRD10M`, and available `MSLMA` with the training statistics.
+6. Converts configured physical-space observation-error standard deviations to normalized-space variances.
+7. Writes station IDs, per-channel observation/receipt times, fractional grid coordinates, and API provenance in canonical metadata.
+
+The default channel mapping matches the current six-pressure-variable, 20-level model layout. If model channel ordering changes, update `options.channel_indices` and `options.surface_level` in the observation configuration.
+
+## NOAA MADIS radiosonde processing
+
+### Access and retrieval
+
+The `madis_radiosonde` source uses NOAA's unrestricted MADIS public archive at `https://madis-data.ncep.noaa.gov/madisPublic1/data/archive`. Hourly gzip files are read from `YYYY/MM/DD/point/raob/netcdf/YYYYMMDD_HH00.gz`. Every archive hour touched by the assimilation window is requested, successfully downloaded payloads are validated as NetCDF, and decompressed files are atomically cached as:
+
+```text
+<base_dir>/<YYYYMMDD>/<HH>/madis_raob_<YYYYMMDDTHH0000Z>.nc
+```
+
+HTTP 404 means that an hourly segment is not published and is skipped. The source remains optional, so the pipeline continues when none of the requested segments is available. The public radiosonde dataset does not require credentials. `MADIS_USERNAME` and `MADIS_PASSWORD` are supported for an authorized MADIS archive tier when the endpoint/root is changed accordingly; credentials are read only from the environment.
+
+MADIS commonly receives only part of a radiosonde cycle by roughly HH+54 minutes and most of the remainder by roughly HH+94 minutes. The default two-hour causal lookback accommodates this latency, but an archive file's sounding time is not its original receipt time. Retrospective use therefore cannot exactly reproduce operational arrival causality. Retrieved URLs and retrieval time are retained in prepared metadata.
+
+### QC and pressure-level preparation
+
+Preparation currently reads mandatory-level pressure, temperature, dewpoint, geopotential height, wind direction, and wind speed. MADIS descriptor values `X`, `Q`, and `B` are rejected. Other descriptors, including untested (`Z`) and interpolated (`I`) values, remain eligible; deployments requiring stricter QC should tighten this policy before production use.
+
+For each station, the newest sounding inside the configured window is retained. Temperature, height, dewpoint-derived specific humidity, and meteorological wind components are linearly interpolated in log pressure to the model's 20 pressure levels. Interpolation is omitted when the surrounding pressure gap exceeds `maximum_interpolation_gap_hpa`, and no vertical extrapolation is performed. Dewpoint is converted to specific humidity using vapor pressure and observed pressure. Wind is converted to eastward/northward metres per second.
+
+The model channel index is computed from its variable-major pressure layout: `UGRD`, `VGRD`, `VVEL`, `TMP`, `HGT`, and `SPFH`, each with all 20 levels. Radiosondes do not populate `VVEL`. Values are normalized with per-variable, per-level training statistics. Configured physical-space error standard deviations are divided by the corresponding training standard deviation and squared before storage. Metadata preserves stations, sounding times, levels, variables, interpolation policy, source URLs, and QC policy.
+
+The default uncertainty values are conservative starting points, not reused PREPBUFR weights. They should be calibrated against innovations and should eventually include representativeness, observation-age, terrain, vertical-interpolation, and duplicate-density inflation.
+
+## NEXRAD VAD Wind Profile processing
+
+The disabled-by-default `nexrad_vwp` source discovers native Level III Product
+48 (`NVW`) objects in the anonymous `unidata-nexrad-level3` S3 bucket. It
+selects the nearest causally published object for each configured radar,
+supports partial radar availability, downloads atomically, and records object
+keys, publication times, ETags, and retrieval times in sidecars and a manifest.
+
+Preparation uses `metpy.io.Level3File` to decode either a bare Level III
+message or one with a WMO communications header. The Product 48 VAD algorithm
+table provides radar coordinates, volume/product times, geometric altitude in
+hundreds of feet MSL, U/V in m/s, and fit RMS in knots. Rows with inconsistent
+component speed or RMS above `maximum_rms_knots` are rejected. When enabled,
+fit RMS is converted to m/s and combined in quadrature with the configured
+base U/V error before normalization.
+
+NVW does not report pressure. The implementation therefore does not perform an
+implicit standard-atmosphere conversion. `model_level_heights_msl_m` must be
+configured explicitly alongside `pressure_levels_hpa`, and
+`native_altitude_reference` must explicitly be `msl`. Each native level is
+assigned to the closest configured model-level height only within
+`maximum_height_difference_m`; at most one wind is retained per radar and
+pressure channel. The default heights are a representative bootstrap mapping,
+not cycle-specific background heights. Replace or validate them against
+collocated model geopotential heights and calibrate the RMS/error model before
+enabling this source operationally.
+
+## MADIS profiler wind processing
+
+The disabled-by-default `madis_profiler` source reads the verified public MADIS
+archive path `LDAD/profiler/netCDF/YYYYMMDD_HH00.gz`. Hourly files contain
+integrated boundary-layer, UHF/VHF, and sodar profiles. Preparation selects the
+newest profile per station, rejects MADIS summary descriptors `X`, `Q`, `B`,
+and `k`, converts native U/V from knots to m/s, and maps the station to
+fractional HRRR coordinates.
+
+Native `levels` are metres above the instrument. Station elevation is added to
+obtain MSL height, then winds are assigned only to the nearest explicitly
+configured `model_level_heights_msl_m` within
+`maximum_height_difference_m`. No standard-atmosphere pressure conversion is
+performed. The same representative-height calibration warning as NEXRAD VWP
+applies. MADIS RASS values are virtual temperature and are retained out of the
+assimilation path because the current `TMP` operator compares actual
+temperature; assimilating RASS requires a virtual-temperature operator or a
+validated moisture correction.
+
+## ASCAT ocean-surface wind processing
+
+The disabled-by-default `ascat` source queries NASA Earthdata CMR for active
+MetOp-B and MetOp-C `ASCAT*-L2-25km` granules intersecting the assimilation
+window and configured CONUS bounding box. CMR discovery is public. NetCDF
+payloads are downloaded from the protected PO.DAAC archive using a bearer
+token read from `EARTHDATA_TOKEN`; credentials are never written to manifests.
+Granule identifiers, source URLs, temporal extents, and retrieval time are
+preserved for provenance.
+
+Preparation reads swath latitude, longitude, per-row/per-vector time, wind
+speed, oceanographic wind-to direction, and the WVC quality flag. Vectors with
+any bit in the configured fatal-quality mask are rejected; the default mask
+rejects GMF-distance, redundancy, rain, inversion, ice, land, variational/KNMI
+QC, monitoring-event, beam-noise, azimuth-diversity, and insufficient-sigma0
+failures. Wind vectors are converted directly to `UGRD10M` and `VGRD10M`,
+mapped to fractional HRRR coordinates, normalized, and assigned surface-point
+errors. Validate the product's flag distribution, ambiguity selection,
+rain-contamination handling, coastal representativeness, and thinning before
+enabling this source operationally.
+
+## MADIS maritime processing
+
+The disabled-by-default `madis_maritime` source reads the public hourly archive
+path `point/maritime/netcdf/YYYYMMDD_HH00.gz`. It includes fixed and moored
+platforms as well as moving, drifting, and ship reports, supplementing direct
+NDBC coverage. Temperature, dewpoint, mean-sea-level pressure, and wind are
+mapped to the existing surface channels; meteorological wind-from direction is
+converted to U/V.
+
+Reports must be observed inside the assimilation window and have
+`timeReceived` no later than the analysis time. MADIS descriptor values `X`,
+`Q`, `B`, and `k` are rejected. The source remains disabled because portions of
+the feed overlap NDBC and should be enabled only with operational cross-source
+duplicate handling and calibrated maritime errors.
+
+## GOES-R Derived Motion Winds processing
+
+The disabled-by-default `goes_winds` source reads NOAA's precomputed GOES-R ABI
+Derived Motion Winds rather than estimating optical flow locally. It searches
+the anonymous public `noaa-goes<satellite>` S3 bucket under
+`ABI-L2-DMWF/YYYY/DDD/HH/`, groups the one-file-per-band products by scan-start
+time, and selects the nearest causal scan containing every configured band.
+The operational GOES-East platform is selected by date unless `satellite` is
+set explicitly. Downloads use size-validated cache reuse, `.part` files,
+atomic replacement, and configured retries.
+
+Preparation reads `lat`, `lon`, `time`, `pressure`, `wind_speed`,
+`wind_direction`, and `DQF` from each NetCDF file. Only `DQF=0` vectors whose
+per-vector J2000 timestamp is inside the assimilation window are eligible.
+Meteorological speed/direction are converted to eastward and northward winds.
+Retrieved pressure is mapped to the nearest configured model level only when
+it is within `maximum_pressure_difference_hpa`; no pressure extrapolation is
+performed. Vectors outside the HRRR domain are dropped. U/V values and
+configured physical error standard deviations are transformed with the
+per-level `UGRD`/`VGRD` training statistics before writing a canonical point
+archive. Metadata retains source object keys, bands, scan/vector times,
+retrieved pressures, satellite, and QC policy.
+
+This source is disabled by default because vectors from multiple spectral
+bands can have correlated or colocated errors. Calibrate U/V uncertainty and
+spatial/duplicate-density thinning against innovations before operational use.
+It can be exercised explicitly with `--source goes_winds`.
+
+## GOES processing in detail
+
+### 1. Scan selection and download
+
+`download_nearest_scan()` determines the operational satellite from the analysis date and configured east/west sector, unless a satellite is explicitly configured. It searches every hourly S3 prefix touched by the asymmetric assimilation window and selects the candidate with the smallest absolute time difference. An earlier scan wins a tie.
+
+The downloader:
+
+1. Reuses a local file when its size agrees with remote metadata.
+2. Writes to a `.part` file.
+3. Checks the downloaded size when remote size is available.
+4. Atomically renames the completed file.
+5. Retries `OSError` and `RuntimeError` failures according to the source options.
+
+Raw files are placed under:
+
+```text
+<base_dir>/<YYYYMMDD>/<HH>/<original GOES filename>.nc
+```
+
+### 2. Preparation
+
+`prepare_goes_observations()`:
+
+1. Verifies that the raw scan is inside the configured assimilation window.
+2. Reads ABI fixed-grid coordinates and projection metadata from the NetCDF file.
+3. Computes latitude/longitude and matches the HRRR longitude convention.
+4. Loads the HRRR target grid from GRIB2 or from an NPZ containing `lats` and `lons`.
+5. Regrids configured ABI bands with xESMF.
+6. Reuses an existing xESMF weight file, or creates one (default: `goes_to_hrrr_weights.nc` beside the output).
+7. Normalizes each channel as `(value - mean) / standard_deviation` using training statistics.
+8. Marks a pixel valid only when every configured band is finite.
+9. Writes a canonical `DenseObservationSet`.
+
+Prepared files are placed under:
+
+```text
+<output_dir>/<YYYYMMDD>/<HH>/<source_id>_obs.npz
+```
+
+### 3. Forecast consumption
+
+`fcst.py` currently has a GOES-specific dense adapter. It expects:
+
+- source ID `goes_abi`
+- file name `goes_abi_obs.npz`
+- normalized values
+- bands exactly `[7, 8, 9, 10, 11, 12, 13, 14, 15, 16]`
+- shape `(model_batch, model_y, model_x, 10)`
+- a shared one-channel valid mask
+
+GOES is used as dense prior-network guidance. Point-source adapters supply sparse observations separately through the observation operators in `score_based_da.py`.
+
+## MRMS processing in detail
+
+### 1. Causal product selection and download
+
+`download_nearest_mrms()` searches the public `noaa-mrms-pds` bucket for reflectivity objects inside the asymmetric source window. The default window ends at analysis time. If S3 publication metadata is available, objects published after the configured availability cutoff are rejected. The nearest RQI object within `quality_time_tolerance_seconds` is downloaded alongside reflectivity.
+
+Cached size-matching files are reused. New downloads use `.part` files, size checks, atomic renames, and configured retries. Both raw files are placed under `<base_dir>/<YYYYMMDD>/<HH>/`.
+
+### 2. Dense preparation
+
+`prepare_mrms_observations()`:
+
+1. Reads the gzipped GRIB2 reflectivity and optional RQI grids.
+2. Separates physical echoes, valid no-echo cells (`-99`), and missing coverage (`-999`).
+3. Converts no echo to a finite clear-air floor while keeping missing cells invalid.
+4. Regrids reflectivity, coverage, and quality to the exact HRRR model grid.
+5. Applies the minimum quality threshold and deterministic clear-air thinning.
+6. Normalizes reflectivity with the training `REFC` mean and standard deviation.
+7. Inflates normalized-space observation variance as quality decreases.
+8. Stores values, validity, RQI/fallback quality, observation age, coordinates, and source/publication provenance in one canonical dense NPZ.
+
+### 3. Forecast consumption
+
+MRMS constrains the model's existing `REFC` surface channel; it is not appended to the GOES prior channels and is not converted to station geometry. The forecast loads its dense values, validity mask, and quality-adjusted per-cell variance, then computes a colocated Gaussian clean-state gradient only for `REFC`. That one-channel gradient is embedded into the complete joint state before the denoiser vector-Jacobian product. Missing or low-quality cells contribute exactly zero gradient, while valid no-echo cells guide `REFC` toward the configured clear-air floor.
+
+MRMS diffusion-variance inflation and guidance strength are currently hardcoded in the forecast guidance parameters. Because neighboring radar pixels have correlated errors, the scale is deliberately conservative; clear-air thinning and quality-aware variance remain active during preparation.
+
+## Running the observation pipeline
+
+Run commands from the repository root after activating the environment.
+
+### Download the nearest GOES scan
+
+```bash
+python src/get_obs.py 2024-05-06T23 \
+  --source goes_abi \
+  --base_dir ./data \
+  --config src/observations/default_config.json \
+  --log_level INFO
+```
+
+### Regrid and normalize the scan
+
+```bash
+python src/make_obs.py path/to/normalize-stats.nc 2024-05-06T23 \
+  --hrrr_grid_file path/to/hrrr-grid.grib2 \
+  --source goes_abi \
+  --base_dir ./data \
+  --output_dir ./data \
+  --config src/observations/default_config.json \
+  --weights_file ./data/goes_to_hrrr_weights.nc \
+  --log_level INFO
+```
+
+Use `--raw_file` to prepare a specific GOES NetCDF file instead of searching the analysis-time directory.
+
+Omit `--source` to download or prepare all enabled sources. `--source` may be repeated to select multiple configured sources. When preparing multiple sources, omit `--raw_file` and `--weights_file`; those options require exactly one selected source.
+
+### Download and prepare dense MRMS
+
+```bash
+python src/get_obs.py 2024-05-06T23 \
+  --source mrms \
+  --base_dir ./data \
+  --config src/observations/default_config.json
+
+python src/make_obs.py path/to/normalize-stats.nc 2024-05-06T23 \
+  --hrrr_grid_file path/to/hrrr-grid.grib2 \
+  --source mrms \
+  --base_dir ./data \
+  --output_dir ./data \
+  --config src/observations/default_config.json \
+  --weights_file ./data/mrms_to_hrrr_weights.nc
+```
+
+The prepared file is `<output_dir>/<YYYYMMDD>/<HH>/mrms_obs.npz`. When `--raw_file` names reflectivity, preparation looks in the same directory for matching RQI.
+
+### Download and prepare point METAR
+
+METAR is enabled by default. It may also be selected explicitly:
+
+```bash
+python src/get_obs.py 2024-05-06T23 \
+  --source metar \
+  --base_dir ./data \
+  --config src/observations/default_config.json
+
+python src/make_obs.py path/to/normalize-stats.nc 2024-05-06T23 \
+  --hrrr_grid_file path/to/hrrr-grid.grib2 \
+  --source metar \
+  --base_dir ./data \
+  --output_dir ./data \
+  --config src/observations/default_config.json
+```
+
+The prepared file is `<output_dir>/<YYYYMMDD>/<HH>/metar_obs.npz`. `--raw_file` may name either the provenance-wrapped cache produced by `get_obs.py` or a raw AWC JSON report array.
+
+### Enable observations in DA
+
+Pass the desired configuration to the forecast with `--obs_config`. Observation loading occurs only on the DA path (`--run_da`); normal forecast execution does not consume these files. The prepared files must be under the forecast `--base_dir` at `<YYYYMMDD>/<HH>/`.
+
+See `python src/fcst.py --help` for the model, SDA model, and DA arguments required by a particular run.
+
+## Adding observations
+
+There are two common extension paths.
+
+### A. Add a point source
+
+For a new raw format:
+
+1. Add `sources/<name>.py` with typed retrieval and preparation functions. Keep heavy optional imports inside the functions that need them.
+2. Parse source-specific settings from `ObservationSourceConfig.options`; validate required options early.
+3. Convert physical locations to fractional model-grid `(y, x, level)` coordinates and values to normalized model space.
+4. Write one canonical `PointObservationSet` archive to `<output_dir>/<YYYYMMDD>/<HH>/<source_id>_obs.npz`, including per-observation normalized-space variances.
+5. Add exports in `sources/__init__.py`.
+6. Add a `source_type` branch in both `../get_obs.py` and `../make_obs.py` (or refactor those `if` statements into a source-handler registry).
+7. Verify that the archive's channel indices target the forecast state correctly. No source-specific forecast adapter is needed for a canonical point source: `../fcst.py` loads and merges every enabled `PointObservationSet` generically.
+8. Add unit tests for parsing, time-window selection, normalization, coordinates, archive round trips, and malformed input.
+9. Add a disabled default configuration entry so deployment-specific configs can opt in safely.
+
+Adding a configuration entry alone is not sufficient: retrieval and preparation must be present in both CLI dispatchers, and prepared channel indices must match the model state.
+
+### B. Add a dense source
+
+1. Implement retrieval and preparation in `sources/<name>.py`.
+2. Regrid to the exact model grid and write `DenseObservationSet` with a clear channel-order attribute, normalized values, valid mask, and normalized-space variance.
+3. Export the implementation and add retrieval/preparation dispatcher branches.
+4. Add a dense adapter in `../fcst.py`. Dense sources are not interchangeable automatically: GOES targets dedicated prior-network channels, while MRMS directly targets the existing `REFC` state channel.
+5. Define how the model consumes the channels. Adding a configuration entry alone cannot change the prior network's expected input channels.
+6. Add source and forecast-adapter tests before enabling the source by default.
+
+### Recommended source implementation contract
+
+A source module should keep retrieval separate from preparation. There is no shared `NewSourceAsset`, `download_nearest_observation()`, or `prepare_new_source()` API. Each implementation defines a source-specific immutable asset and descriptive function names. The existing GOES API is one concrete example:
+
+```python
+@dataclass(frozen=True)
+class GoesScanAsset:
+    path: Path
+    object_key: str
+    scan_time: datetime
+    satellite: int
+
+
+def download_nearest_scan(
+    analysis_time: datetime,
+    output_directory: str | Path,
+    config: ObservationSourceConfig,
+    filesystem: ObjectStore | None = None,
+) -> GoesScanAsset:
+    ...
+
+
+def find_local_scan(
+    directory: str | Path,
+    analysis_time: datetime,
+    config: ObservationSourceConfig,
+) -> GoesScanAsset:
+    ...
+
+
+def prepare_goes_observations(
+    asset: GoesScanAsset,
+    analysis_time: datetime,
+    hrrr_grid_path: str | Path,
+    normalization_path: str | Path,
+    output_path: str | Path,
+    config: ObservationSourceConfig,
+    weights_path: str | Path | None = None,
+) -> DenseObservationSet:
+    ...
+```
+
+Other sources use equivalent source-specific APIs. For example, METAR uses `MetarAsset`, `download_metar_reports()`, `find_local_metar()`, `metar_asset_from_path()`, and `prepare_metar_observations()`. Local-discovery functions support normal preparation after a separate retrieval run, while the `*_asset_from_path()` helpers used by most point sources support `make_obs.py --raw_file`. GOES and MRMS instead construct explicit-path assets from filename metadata and related files directly in `make_obs.py`.
+
+Retrieval should preserve provenance, use a temporary file plus atomic rename, validate cached/downloaded assets, and honor the assimilation window. Preparation should validate dimensions and units, normalize values and variances consistently, populate metadata, save the canonical archive to `output_path` only after validation succeeds, and return the validated observation object for testing or immediate inspection.
+
+## Testing
+
+The schema and source-helper tests do not require TensorFlow or network access:
+
+```bash
+PYTHONPATH=src python -m unittest discover \
+  -s src/tests \
+  -p 'test_observations.py' \
+  -v
+
+PYTHONPATH=src python -m unittest discover \
+  -s src/tests \
+  -p 'test_observation_pipeline_cli.py' \
+  -v
+```
+
+For a new source, use an in-memory/fake object store for discovery tests and small synthetic arrays for geometry and NPZ tests. Network downloads and full xESMF regridding are better covered by separate integration tests with fixed fixtures.
+
+## Failure behavior and troubleshooting
+
+- **Unknown source ID:** `ObservationPipelineConfig.get_source()` raises `KeyError`.
+- **Known but unsupported source type:** the retrieval/preparation CLI raises `NotImplementedError`.
+- **No scan in the window:** discovery or local preparation raises `FileNotFoundError`.
+- **Optional prepared source missing:** DA logs a warning and continues.
+- **Required prepared source missing:** DA raises `FileNotFoundError`.
+- **Wrong normalization statistics:** preparation raises for missing variables, malformed statistics, non-finite means, or non-positive standard deviations.
+- **Wrong grid file:** an NPZ grid must contain matching rank-2 `lats` and `lons`; GRIB2 loading requires `pygrib`.
+- **Regridding dependency errors:** GOES and MRMS preparation require `xarray` and `xesmf`; downloading requires `s3fs`; MRMS decoding also requires `pygrib`.
+- **No valid MRMS cells:** verify sentinel values, target-grid overlap, `minimum_quality`, and RQI availability. Valid no echo is distinct from missing radar coverage.
+- **MRMS guidance is too strong:** reduce the hardcoded MRMS guidance scale, increase prepared variances, or increase spatial thinning after evaluating scientific impact. Dense guidance assumes diagonal errors even though neighboring radar pixels are correlated.
+- **Stale weights:** xESMF reuses the configured weight file based on its existence. Remove it or choose a new `--weights_file` when source/target grids or the regridding method change.
+- **GOES forecast shape errors:** the prepared grid, batch size, band order, and mask must match the model assumptions listed above.
+- **Point archive errors:** verify identical channel keys across locations, values, and variances; matching observation counts; a common batch size; and finite positive variances.
+
+Use `--log_level DEBUG` on retrieval/preparation commands and inspect the metadata in the prepared NPZ when diagnosing provenance, scan time, normalization file, or regridding choices.

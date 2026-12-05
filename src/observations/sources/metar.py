@@ -44,7 +44,7 @@ from ..schema import (
 LOGGER = logging.getLogger(__name__)
 _AWC_METAR_ENDPOINT = "https://aviationweather.gov/api/data/metar"
 _IEM_ASOS_ENDPOINT = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
-_KNOTS_TO_METERS_PER_SECOND = 0.514444
+_KNOTS_TO_METERS_PER_SECOND = 0.5144444444444445
 _SUPPORTED_VARIABLES = frozenset(
     {"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"}
 )
