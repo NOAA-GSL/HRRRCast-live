@@ -13,7 +13,12 @@ from observations import (
     ObservationPipelineConfig,
     ObservationSourceConfig,
 )
-from observations.sources import download_nearest_mrms, download_nearest_scan
+from observations.sources import (
+    MetarAvailabilityError,
+    download_metar_reports,
+    download_nearest_mrms,
+    download_nearest_scan,
+)
 import utils
 from utils import setup_logging
 
@@ -31,6 +36,12 @@ def _download_source(analysis_time, output_directory, source_config):
         )
     if source_config.source_type == "mrms":
         return download_nearest_mrms(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type == "awc_metar":
+        return download_metar_reports(
             analysis_time,
             output_directory,
             source_config,
@@ -78,9 +89,16 @@ def download_observations(
             asset = _download_source(
                 analysis_time, output_directory, source_config
             )
-        except Exception:
+        except Exception as exc:
             if source_config.required or source_ids is not None:
                 raise
+            if isinstance(exc, MetarAvailabilityError):
+                LOGGER.warning(
+                    "Skipping optional observation source %s: %s",
+                    source_config.source_id,
+                    exc,
+                )
+                continue
             LOGGER.warning(
                 "Skipping optional observation source %s after retrieval failed.",
                 source_config.source_id,

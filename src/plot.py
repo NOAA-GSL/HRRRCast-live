@@ -597,7 +597,7 @@ def plot_forecast_data(datetime_str: str,
         config.probability_fill_contours = probability_fill_contours
         config_dict = config.__dict__
         
-        n_workers = lead_hour_int
+        n_workers = lead_hour_int + 1
         logger.info(f"Parallel plotting using {n_workers} workers (one per lead hour)")
         # Parallel plotting over lead hours
         args_list = []

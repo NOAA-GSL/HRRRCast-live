@@ -14,7 +14,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -52,7 +52,8 @@ from score_based_da import (
     compute_sda_posterior_guidance,
     build_observation_operator,
     create_pseudo_station_locations,
-    load_and_merge_real_observations_with_uncertainties,
+    merge_real_observation_data,
+    merge_real_station_locations,
     compute_observation_density_factors,
 )
 from observations import (
@@ -60,6 +61,7 @@ from observations import (
     DenseObservationSet,
     ObservationKind,
     ObservationPipelineConfig,
+    PointObservationSet,
 )
 import utils
 from utils import setup_logging
@@ -1568,65 +1570,112 @@ class WeatherForecaster:
                 self.channel_maxs[:x_bck.shape[-1]]
             )
 
-            # Load only point-observation sources explicitly enabled in the
-            # observation configuration. Optional missing sources are skipped.
-            station_files = []
-            obs_files = []
-            observation_type_uncertainties = []
+            # Load every enabled canonical point source. Each archive carries
+            # aligned locations, normalized values, and per-observation variances.
+            point_paths = []
+            station_location_sets = []
+            observation_sets = []
+            observation_variance_sets = []
+            expected_analysis_time = init_datetime.replace(tzinfo=timezone.utc)
+            model_batch = int(model_input.shape[0])
             for source in observation_config.enabled_sources:
-                if (
-                    source.representation is not ObservationKind.POINT
-                    or source.source_type != "legacy_npz"
-                ):
+                if source.representation is not ObservationKind.POINT:
                     continue
-                locations_file = os.path.join(
+                point_path = os.path.join(
                     args.base_dir,
                     date_str,
-                    str(source.options["locations_file"]),
+                    f"{source.source_id}_obs.npz",
                 )
-                values_file = os.path.join(
-                    args.base_dir,
-                    date_str,
-                    str(source.options["values_file"]),
-                )
-                if os.path.exists(locations_file) and os.path.exists(values_file):
-                    if source.default_variance is None:
-                        raise ValueError(
-                            f"Point source {source.source_id!r} requires "
-                            "default_variance."
+                if not os.path.exists(point_path):
+                    if not source.required:
+                        logger.warning(
+                            "Skipping optional observation source %s because "
+                            "its prepared archive is missing.",
+                            source.source_id,
                         )
-                    station_files.append(locations_file)
-                    obs_files.append(values_file)
-                    observation_type_uncertainties.append(
-                        source.default_variance
-                    )
-                elif source.required:
+                        continue
                     raise FileNotFoundError(
-                        f"Required observation files are missing for "
+                        f"Required point-observation archive is missing for "
+                        f"{source.source_id!r}: {point_path}"
+                    )
+
+                observations = PointObservationSet.load_npz(point_path)
+                if observations.metadata.source_id != source.source_id:
+                    raise ValueError(
+                        f"Point archive {point_path} declares source_id "
+                        f"{observations.metadata.source_id!r}; expected "
                         f"{source.source_id!r}."
                     )
-                else:
-                    logger.warning(
-                        "Skipping optional observation source %s because its "
-                        "prepared files are missing.",
-                        source.source_id,
+                if observations.metadata.analysis_time != expected_analysis_time:
+                    raise ValueError(
+                        f"Point archive {point_path} targets analysis time "
+                        f"{observations.metadata.analysis_time}; expected "
+                        f"{expected_analysis_time}."
                     )
-            has_obs = bool(station_files)
+                if not observations.metadata.normalized:
+                    raise ValueError(
+                        f"Point archive {point_path} must contain normalized values."
+                    )
+                invalid_channels = [
+                    channel
+                    for channel in observations.channels
+                    if channel >= self.predicted_channels
+                ]
+                if invalid_channels:
+                    raise ValueError(
+                        f"Point archive {point_path} contains channels outside "
+                        f"the forecast state: {invalid_channels}."
+                    )
+
+                station_groups = {
+                    str(channel): [
+                        tuple(float(value) for value in location)
+                        for location in observations.locations[channel]
+                    ]
+                    for channel in observations.channels
+                }
+                locations_per_var = {
+                    channel: str(channel) for channel in observations.channels
+                }
+                source_values = {}
+                source_variances = {}
+                for channel in observations.channels:
+                    values = observations.values[channel]
+                    variances = observations.variances[channel]
+                    if values.shape[0] == 1 and model_batch > 1:
+                        values = np.broadcast_to(
+                            values, (model_batch, values.shape[1])
+                        ).copy()
+                        variances = np.broadcast_to(
+                            variances, values.shape
+                        ).copy()
+                    elif values.shape[0] != model_batch:
+                        raise ValueError(
+                            f"Point archive {point_path} has batch size "
+                            f"{values.shape[0]}; expected {model_batch}."
+                        )
+                    source_values[channel] = values
+                    source_variances[channel] = variances
+
+                point_paths.append(point_path)
+                station_location_sets.append((station_groups, locations_per_var))
+                observation_sets.append(source_values)
+                observation_variance_sets.append(source_variances)
+            has_obs = bool(point_paths)
 
             # Load and merge station locations and observation data, or create pseudo-observations 
             # if no real data is available.
             if has_obs:
-                logger.info(f"Loading and merging station locations from {station_files}")
-                logger.info(f"Loading and merging observation data from {obs_files}")
-                (
-                    station_groups,
-                    station_locations_per_var,
-                    observation_data,
-                    observation_variances_per_var,
-                ) = load_and_merge_real_observations_with_uncertainties(
-                    station_files,
-                    obs_files,
-                    observation_type_uncertainties,
+                logger.info(
+                    "Loading and merging canonical point observations from %s",
+                    point_paths,
+                )
+                station_groups, station_locations_per_var = (
+                    merge_real_station_locations(station_location_sets)
+                )
+                observation_data = merge_real_observation_data(observation_sets)
+                observation_variances_per_var = merge_real_observation_data(
+                    observation_variance_sets
                 )
 
                 # clip observations to valid range

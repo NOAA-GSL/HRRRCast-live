@@ -56,6 +56,46 @@
         "clear_air_stride": 8,
         "grid_id": "hrrr-conus"
       }
+    },
+    {
+      "source_id": "metar",
+      "source_type": "awc_metar",
+      "representation": "point",
+      "enabled": true,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 75,
+        "after_minutes": 0
+      },
+      "options": {
+        "endpoint": "https://aviationweather.gov/api/data/metar",
+        "bbox": [20.0, -130.0, 55.0, -60.0],
+        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
+        "channel_indices": {
+          "MSLMA": 121,
+          "T2M": 123,
+          "UGRD10M": 124,
+          "VGRD10M": 125,
+          "D2M": 128
+        },
+        "error_stddevs": {
+          "T2M": 1.0,
+          "D2M": 1.5,
+          "UGRD10M": 2.0,
+          "VGRD10M": 2.0,
+          "MSLMA": 150.0
+        },
+        "require_receipt_time": true,
+        "max_history_days": 30,
+        "historical_fallback_enabled": true,
+        "historical_endpoint": "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py",
+        "surface_level": 20.0,
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 60,
+        "grid_id": "hrrr-conus"
+      }
     }
   ]
 }
