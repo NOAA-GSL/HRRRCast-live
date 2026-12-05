@@ -24,6 +24,11 @@ from typing import Any, Protocol, Sequence
 import numpy as np
 
 from ..config import ObservationSourceConfig
+from ..grids import (
+    load_hrrr_grid,
+    make_xesmf_regridder,
+    match_longitude_convention,
+)
 from ..schema import DenseObservationSet, ObservationKind, ObservationMetadata
 
 
@@ -317,55 +322,6 @@ def geostationary_lat_lon(
     )
 
 
-def match_longitude_convention(
-    source_longitudes: np.ndarray,
-    target_longitudes: np.ndarray,
-) -> np.ndarray:
-    """Express source longitudes in the target grid's longitude convention."""
-    source_longitudes = np.asarray(source_longitudes, dtype=np.float32)
-    target_longitudes = np.asarray(target_longitudes, dtype=np.float32)
-    finite_target = target_longitudes[np.isfinite(target_longitudes)]
-    if finite_target.size == 0:
-        raise ValueError("Target longitude grid contains no finite coordinates.")
-    if np.nanmin(finite_target) >= 0.0 and np.nanmax(finite_target) > 180.0:
-        return np.mod(source_longitudes, np.float32(360.0)).astype(np.float32)
-    return (
-        np.mod(source_longitudes + np.float32(180.0), np.float32(360.0))
-        - np.float32(180.0)
-    ).astype(np.float32)
-
-
-def load_hrrr_grid(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
-    """Load the HRRR latitude/longitude grid from GRIB2 or an NPZ archive."""
-    path = Path(path)
-    if path.suffix.lower() == ".npz":
-        with np.load(path, allow_pickle=False) as archive:
-            if "lats" not in archive or "lons" not in archive:
-                raise ValueError("HRRR grid NPZ must contain 'lats' and 'lons'.")
-            latitudes = np.asarray(archive["lats"], dtype=np.float32)
-            longitudes = np.asarray(archive["lons"], dtype=np.float32)
-    else:
-        try:
-            import pygrib
-        except ImportError as exc:
-            raise ImportError(
-                "Loading an HRRR GRIB grid requires the 'pygrib' package."
-            ) from exc
-        messages = pygrib.open(str(path))
-        try:
-            latitudes, longitudes = messages[1].latlons()
-        finally:
-            messages.close()
-        latitudes = np.asarray(latitudes, dtype=np.float32)
-        longitudes = np.asarray(longitudes, dtype=np.float32)
-
-    if latitudes.ndim != 2 or longitudes.shape != latitudes.shape:
-        raise ValueError("HRRR latitude/longitude grids must be matching rank-2 arrays.")
-    if not np.all(np.isfinite(latitudes)) or not np.all(np.isfinite(longitudes)):
-        raise ValueError("HRRR latitude/longitude grids must be finite.")
-    return latitudes, longitudes
-
-
 def _normalization_stats(dataset, variable_name: str) -> tuple[float, float]:
     if variable_name not in dataset:
         raise KeyError(
@@ -421,11 +377,6 @@ def prepare_goes_observations(
         import xarray as xr
     except ImportError as exc:
         raise ImportError("GOES preparation requires the 'xarray' package.") from exc
-    try:
-        import xesmf as xe
-    except ImportError as exc:
-        raise ImportError("GOES regridding requires the 'xesmf' package.") from exc
-
     bands = tuple(int(band) for band in config.options.get("bands", range(7, 17)))
     if not bands or len(set(bands)) != len(bands):
         raise ValueError("GOES bands must be a non-empty sequence of unique integers.")
@@ -461,22 +412,15 @@ def prepare_goes_observations(
             lat=(("y", "x"), source_latitudes),
             lon=(("y", "x"), source_longitudes),
         )
-        target = xr.Dataset(
-            coords={
-                "lat": (("y", "x"), hrrr_latitudes),
-                "lon": (("y", "x"), hrrr_longitudes),
-            }
-        )
         if weights_path is None:
             weights_path = Path(output_path).with_name("goes_to_hrrr_weights.nc")
-        weights_path = Path(weights_path)
-        weights_path.parent.mkdir(parents=True, exist_ok=True)
-        regridder = xe.Regridder(
-            source,
-            target,
-            str(config.options.get("regrid_method", "bilinear")),
-            filename=str(weights_path),
-            reuse_weights=weights_path.exists(),
+        regridder = make_xesmf_regridder(
+            source_latitudes,
+            source_longitudes,
+            hrrr_latitudes,
+            hrrr_longitudes,
+            method=str(config.options.get("regrid_method", "bilinear")),
+            weights_path=weights_path,
         )
         try:
             regridded = regridder(source, keep_attrs=True).load()

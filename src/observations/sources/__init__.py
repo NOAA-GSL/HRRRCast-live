@@ -6,8 +6,6 @@ from .goes import (
     find_local_scan,
     find_nearest_scan,
     geostationary_lat_lon,
-    load_hrrr_grid,
-    match_longitude_convention,
     operational_satellite,
     prepare_goes_observations,
     satellite_from_path,
@@ -22,6 +20,18 @@ from .mrms import (
     mrms_time_from_path,
     prepare_mrms_observations,
 )
+from .metar import (
+    MetarAsset,
+    MetarAvailabilityError,
+    MetarRequestError,
+    download_metar_reports,
+    find_local_metar,
+    metar_asset_from_path,
+    parse_awc_time,
+    prepare_metar_observations,
+    select_metar_reports,
+    wind_components,
+)
 
 __all__ = [
     "GoesScanAsset",
@@ -29,8 +39,6 @@ __all__ = [
     "find_local_scan",
     "find_nearest_scan",
     "geostationary_lat_lon",
-    "load_hrrr_grid",
-    "match_longitude_convention",
     "operational_satellite",
     "prepare_goes_observations",
     "satellite_from_path",
@@ -42,4 +50,14 @@ __all__ = [
     "find_nearest_product",
     "mrms_time_from_path",
     "prepare_mrms_observations",
+    "MetarAsset",
+    "MetarAvailabilityError",
+    "MetarRequestError",
+    "download_metar_reports",
+    "find_local_metar",
+    "metar_asset_from_path",
+    "parse_awc_time",
+    "prepare_metar_observations",
+    "select_metar_reports",
+    "wind_components",
 ]

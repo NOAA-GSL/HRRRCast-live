@@ -27,19 +27,22 @@ class ObservationKind(str, Enum):
     DENSE = "dense"
 
 
-def _as_utc_iso(value: datetime) -> str:
+def as_utc(value: datetime) -> datetime:
+    """Return a datetime as timezone-aware UTC, assuming naive values are UTC."""
     if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    else:
-        value = value.astimezone(timezone.utc)
-    return value.isoformat().replace("+00:00", "Z")
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
-def _parse_datetime(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+def format_utc(value: datetime) -> str:
+    """Format a datetime as an ISO 8601 UTC timestamp ending in ``Z``."""
+    return as_utc(value).isoformat().replace("+00:00", "Z")
+
+
+def parse_datetime(value: str) -> datetime:
+    """Parse an ISO 8601 timestamp and return a timezone-aware UTC datetime."""
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    return as_utc(parsed)
 
 
 def _read_scalar(archive: np.lib.npyio.NpzFile, key: str) -> Any:
@@ -101,8 +104,8 @@ class ObservationMetadata:
     def to_dict(self) -> dict[str, Any]:
         return {
             "source_id": self.source_id,
-            "analysis_time": _as_utc_iso(self.analysis_time),
-            "observation_time": _as_utc_iso(self.observation_time),
+            "analysis_time": format_utc(self.analysis_time),
+            "observation_time": format_utc(self.observation_time),
             "grid_id": self.grid_id,
             "normalized": self.normalized,
             "attributes": dict(self.attributes),
@@ -116,8 +119,8 @@ class ObservationMetadata:
             raise ValueError(f"Observation metadata is missing fields: {missing}.")
         return cls(
             source_id=str(values["source_id"]),
-            analysis_time=_parse_datetime(str(values["analysis_time"])),
-            observation_time=_parse_datetime(str(values["observation_time"])),
+            analysis_time=parse_datetime(str(values["analysis_time"])),
+            observation_time=parse_datetime(str(values["observation_time"])),
             grid_id=str(values["grid_id"]),
             normalized=bool(values.get("normalized", True)),
             attributes=dict(values.get("attributes", {})),

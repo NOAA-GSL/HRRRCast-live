@@ -26,8 +26,14 @@ from typing import Any, Sequence
 import numpy as np
 
 from ..config import ObservationSourceConfig
+from ..grids import (
+    load_hrrr_grid,
+    make_xesmf_regridder,
+    match_longitude_convention,
+    regrid_masked,
+)
 from ..schema import DenseObservationSet, ObservationKind, ObservationMetadata
-from .goes import ObjectStore, load_hrrr_grid, match_longitude_convention
+from .goes import ObjectStore
 
 
 LOGGER = logging.getLogger(__name__)
@@ -378,68 +384,6 @@ def classify_reflectivity(
     return values, valid, echo
 
 
-def _make_regridder(
-    source_latitudes: np.ndarray,
-    source_longitudes: np.ndarray,
-    target_latitudes: np.ndarray,
-    target_longitudes: np.ndarray,
-    *,
-    method: str,
-    weights_path: Path,
-):
-    try:
-        import xarray as xr
-        import xesmf as xe
-    except ImportError as exc:
-        raise ImportError("MRMS regridding requires 'xarray' and 'xesmf'.") from exc
-    source_grid = xr.Dataset(
-        coords={
-            "lat": (("y", "x"), source_latitudes),
-            "lon": (("y", "x"), source_longitudes),
-        }
-    )
-    target_grid = xr.Dataset(
-        coords={
-            "lat": (("y", "x"), target_latitudes),
-            "lon": (("y", "x"), target_longitudes),
-        }
-    )
-    weights_path.parent.mkdir(parents=True, exist_ok=True)
-    return xe.Regridder(
-        source_grid,
-        target_grid,
-        method,
-        filename=str(weights_path),
-        reuse_weights=weights_path.exists(),
-    )
-
-
-def _regrid_masked(
-    values: np.ndarray,
-    valid: np.ndarray,
-    regridder,
-    *,
-    minimum_coverage: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    import xarray as xr
-
-    valid_float = valid.astype(np.float32)
-    numerator = regridder(
-        xr.DataArray(
-            np.where(valid, values, 0.0).astype(np.float32), dims=("y", "x")
-        )
-    )
-    coverage = regridder(xr.DataArray(valid_float, dims=("y", "x")))
-    coverage_values = np.asarray(coverage.values, dtype=np.float32)
-    target_valid = np.isfinite(coverage_values) & (
-        coverage_values >= np.float32(minimum_coverage)
-    )
-    with np.errstate(invalid="ignore", divide="ignore"):
-        target_values = np.asarray(numerator.values, dtype=np.float32) / coverage_values
-    target_values = np.where(target_valid, target_values, np.nan).astype(np.float32)
-    return target_values, target_valid
-
-
 def _normalization_stats(dataset, variable_name: str) -> tuple[float, float]:
     if variable_name not in dataset:
         raise KeyError(
@@ -515,7 +459,7 @@ def prepare_mrms_observations(
     if weights_path is None:
         weights_path = Path(output_path).with_name("mrms_to_hrrr_weights.nc")
     weights_path = Path(weights_path)
-    regridder = _make_regridder(
+    regridder = make_xesmf_regridder(
         source_latitudes,
         source_longitudes,
         target_latitudes,
@@ -526,7 +470,7 @@ def prepare_mrms_observations(
     minimum_coverage = float(options.get("minimum_coverage_fraction", 0.5))
     if not 0.0 < minimum_coverage <= 1.0:
         raise ValueError("minimum_coverage_fraction must be in (0, 1].")
-    regridded_reflectivity, valid_mask_2d = _regrid_masked(
+    regridded_reflectivity, valid_mask_2d = regrid_masked(
         reflectivity,
         source_valid,
         regridder,
@@ -563,7 +507,7 @@ def prepare_mrms_observations(
             quality_weights_path = weights_path.with_name(
                 f"{weights_path.stem}_quality{weights_path.suffix}"
             )
-            quality_regridder = _make_regridder(
+            quality_regridder = make_xesmf_regridder(
                 quality_latitudes,
                 quality_longitudes,
                 target_latitudes,
@@ -571,7 +515,7 @@ def prepare_mrms_observations(
                 method=method,
                 weights_path=quality_weights_path,
             )
-        quality, regridded_quality_valid = _regrid_masked(
+        quality, regridded_quality_valid = regrid_masked(
             raw_quality,
             quality_valid,
             quality_regridder,

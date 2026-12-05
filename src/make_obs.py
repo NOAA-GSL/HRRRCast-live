@@ -16,10 +16,13 @@ from observations import (
 from observations.sources import (
     GoesScanAsset,
     MrmsAsset,
+    find_local_metar,
     find_local_mrms,
     find_local_scan,
+    metar_asset_from_path,
     mrms_time_from_path,
     prepare_goes_observations,
+    prepare_metar_observations,
     prepare_mrms_observations,
     satellite_from_path,
     scan_start_from_path,
@@ -101,6 +104,22 @@ def _prepare_source(
             output_path=output_path,
             config=source_config,
             weights_path=weights_file,
+        )
+        return
+
+    if source_config.source_type == "awc_metar":
+        asset = (
+            find_local_metar(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else metar_asset_from_path(raw_file)
+        )
+        prepare_metar_observations(
+            asset=asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
         )
         return
 
