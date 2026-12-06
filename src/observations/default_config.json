@@ -384,7 +384,7 @@
       "source_id": "goes_winds",
       "source_type": "goes_winds",
       "representation": "point",
-      "enabled": false,
+      "enabled": true,
       "required": false,
       "default_variance": null,
       "assimilation_window": {
@@ -407,8 +407,7 @@
         },
         "download_attempts": 3,
         "download_retry_seconds": 5,
-        "grid_id": "hrrr-conus",
-        "availability_note": "Disabled by default pending innovation-based error calibration and duplicate-density thinning. Uses only DQF=0 full-disk GOES-R ABI Derived Motion Winds."
+        "grid_id": "hrrr-conus"
       }
     }
   ]
