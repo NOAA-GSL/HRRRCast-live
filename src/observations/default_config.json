@@ -101,7 +101,7 @@
       "source_id": "madis_radiosonde",
       "source_type": "madis_raob",
       "representation": "point",
-      "enabled": false,
+      "enabled": true,
       "required": false,
       "default_variance": null,
       "assimilation_window": {
@@ -134,7 +134,7 @@
       "source_id": "madis_mesonet",
       "source_type": "madis_mesonet",
       "representation": "point",
-      "enabled": false,
+      "enabled": true,
       "required": false,
       "default_variance": null,
       "assimilation_window": {

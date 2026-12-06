@@ -254,11 +254,28 @@ def _normalization_stats(
 
 
 def _specific_humidity(dewpoint_kelvin: np.ndarray, pressure_hpa: np.ndarray) -> np.ndarray:
+    """Return specific humidity in kg/kg from dewpoint and pressure in hPa."""
     dewpoint_celsius = dewpoint_kelvin - 273.15
     vapor_pressure = 6.112 * np.exp(
         17.67 * dewpoint_celsius / np.maximum(dewpoint_celsius + 243.5, 1.0)
     )
     return 0.622 * vapor_pressure / np.maximum(pressure_hpa - 0.378 * vapor_pressure, 1.0)
+
+
+def _pressure_hpa(values: np.ndarray, units: object) -> np.ndarray:
+    """Convert MADIS pressure values to the hPa convention used by model levels."""
+    pressure = np.asarray(values, dtype=np.float64)
+    normalized_units = str(units or "").strip().lower().replace(" ", "")
+    if normalized_units in {"pa", "pascal", "pascals"}:
+        return pressure / 100.0
+    if normalized_units in {"hpa", "hectopascal", "hectopascals", "mb", "mbar"}:
+        return pressure
+    if not normalized_units:
+        finite = pressure[np.isfinite(pressure) & (np.abs(pressure) < 9.0e8)]
+        if finite.size and float(np.nanmedian(np.abs(finite))) > 2_000.0:
+            return pressure / 100.0
+        return pressure
+    raise ValueError(f"Unsupported MADIS radiosonde pressure units: {units!r}.")
 
 
 def _interpolate_profile(
@@ -317,6 +334,7 @@ def _read_soundings(
             if names.ndim > 1:
                 names = np.asarray(["".join(row).strip() for row in names])
             times = np.asarray(dataset["synTime"].values, dtype=np.float64)
+            pressure_units = dataset["prMan"].attrs.get("units", "")
             for record_index in range(times.size):
                 if not np.isfinite(times[record_index]):
                     continue
@@ -333,7 +351,9 @@ def _read_soundings(
                     "time": observation_time,
                     "latitude": latitude,
                     "longitude": longitude,
-                    "pressure": np.asarray(dataset["prMan"].values[record_index]),
+                    "pressure": _pressure_hpa(
+                        dataset["prMan"].values[record_index], pressure_units
+                    ),
                 }
                 for name in ("tpMan", "tdMan", "htMan", "wdMan", "wsMan"):
                     if name in dataset:
@@ -458,6 +478,7 @@ def prepare_madis_radiosonde_observations(
             "request_urls": list(asset.request_urls),
             "retrieved_at": format_utc(asset.retrieved_at),
             "pressure_levels_hpa": list(levels),
+            "physical_units": {"SPFH": "kg kg-1"},
             "variables": list(variables),
             "station_ids": {str(key): value for key, value in station_ids.items()},
             "observation_times": {str(key): value for key, value in observation_times.items()},

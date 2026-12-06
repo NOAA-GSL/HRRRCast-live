@@ -310,7 +310,12 @@ class MrmsSourceTest(unittest.TestCase):
 
 
 class MadisRadiosondeSourceTest(unittest.TestCase):
-    def _config(self, *, before_minutes: int = 120) -> ObservationSourceConfig:
+    def _config(
+        self,
+        *,
+        before_minutes: int = 120,
+        variables: tuple[str, ...] = ("TMP",),
+    ) -> ObservationSourceConfig:
         return ObservationSourceConfig.from_dict(
             {
                 "source_id": "madis_radiosonde",
@@ -323,10 +328,10 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
                     "after_minutes": 0,
                 },
                 "options": {
-                    "variables": ["TMP"],
+                    "variables": list(variables),
                     "pressure_levels_hpa": MODEL_PRESSURE_LEVELS,
                     "maximum_interpolation_gap_hpa": 100,
-                    "error_stddevs": {"TMP": 1.0},
+                    "error_stddevs": {"TMP": 1.0, "SPFH": 0.001},
                     "download_attempts": 1,
                     "download_retry_seconds": 0,
                 },
@@ -411,6 +416,75 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
             np.testing.assert_allclose(observations.variances[channel_900], [[0.25]])
             self.assertTrue(output_path.is_file())
             self.assertNotIn(3 * 20 + MODEL_PRESSURE_LEVELS.index(800), observations.channels)
+
+    def test_prepare_converts_pa_pressure_and_spfh_to_model_kg_per_kg(self) -> None:
+        analysis_time = datetime(2024, 5, 6, 23, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory_name:
+            directory = Path(directory_name)
+            raw_path = directory / "madis_raob_20240506T230000Z.nc"
+            dataset = xr.Dataset(
+                {
+                    "staName": (("recNum",), np.asarray([b"KDEN"])),
+                    "staLat": (("recNum",), np.asarray([39.5], dtype=np.float32)),
+                    "staLon": (("recNum",), np.asarray([-100.5], dtype=np.float32)),
+                    "synTime": (("recNum",), np.asarray([analysis_time.timestamp()])),
+                    "prMan": (
+                        ("recNum", "manLevel"),
+                        np.asarray([[100_000.0, 90_000.0, 80_000.0]], dtype=np.float32),
+                        {"units": "Pa"},
+                    ),
+                    "tdMan": (
+                        ("recNum", "manLevel"),
+                        np.asarray([[290.0, 280.0, 270.0]], dtype=np.float32),
+                        {"units": "K"},
+                    ),
+                    "tdManDD": (
+                        ("recNum", "manLevel"),
+                        np.asarray([[b"S", b"S", b"X"]], dtype="S1"),
+                    ),
+                }
+            )
+            dataset.to_netcdf(raw_path)
+
+            grid_path = directory / "grid.npz"
+            np.savez(
+                grid_path,
+                lats=np.asarray([[39.0, 39.0], [40.0, 40.0]], dtype=np.float32),
+                lons=np.asarray([[-101.0, -100.0], [-101.0, -100.0]], dtype=np.float32),
+            )
+            normalization_path = directory / "normalization.nc"
+            stats = np.vstack(
+                [np.zeros(20), np.ones(20), np.zeros(20), np.full(20, 0.05)]
+            ).astype(np.float32)
+            xr.Dataset({"SPFH": (("stat", "level"), stats)}).to_netcdf(
+                normalization_path
+            )
+
+            observations = prepare_madis_radiosonde_observations(
+                MadisRadiosondeAsset(
+                    paths=(raw_path,),
+                    request_urls=("https://example.test/raob.gz",),
+                    retrieved_at=analysis_time,
+                ),
+                analysis_time,
+                grid_path,
+                normalization_path,
+                directory / "raob_obs.npz",
+                self._config(variables=("SPFH",)),
+            )
+
+            channel_900 = 5 * 20 + MODEL_PRESSURE_LEVELS.index(900)
+            channel_1000 = 5 * 20 + MODEL_PRESSURE_LEVELS.index(1000)
+            expected_900 = 0.622 * 9.911891 / (900.0 - 0.378 * 9.911891)
+            expected_1000 = 0.622 * 19.179969 / (1000.0 - 0.378 * 19.179969)
+            np.testing.assert_allclose(observations.values[channel_900], [[expected_900]], rtol=1e-5)
+            np.testing.assert_allclose(observations.values[channel_1000], [[expected_1000]], rtol=1e-5)
+            np.testing.assert_allclose(observations.variances[channel_900], [[1.0e-6]])
+            self.assertEqual(
+                observations.metadata.attributes["physical_units"]["SPFH"],
+                "kg kg-1",
+            )
+            self.assertNotIn(5 * 20 + MODEL_PRESSURE_LEVELS.index(800), observations.channels)
 
 
 class MetarSourceTest(unittest.TestCase):
