@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+import warnings
 
 import numpy as np
 import xarray as xr
@@ -378,145 +379,154 @@ def _read_reports(
     for path in paths:
         if not path.is_file():
             raise FileNotFoundError(f"MADIS mesonet NetCDF does not exist: {path}.")
-        with xr.open_dataset(path, decode_times=False, mask_and_scale=True) as dataset:
-            required = {"latitude", "longitude", "observationTime"}
-            missing = required - set(dataset.variables)
-            if missing:
-                raise ValueError(f"MADIS mesonet file {path} is missing {sorted(missing)}.")
-            if "recNum" not in dataset.sizes:
-                raise ValueError(f"MADIS mesonet file {path} has no recNum dimension.")
-            size = int(dataset.sizes["recNum"])
-            latitude = _numbers(dataset, "latitude", size)
-            longitude = _numbers(dataset, "longitude", size)
-            elevation = _numbers(dataset, "elevation", size)
-            observation_epoch = _numbers(dataset, "observationTime", size)
-            received_epoch = _numbers(dataset, "receivedTime", size)
-            report_epoch = _numbers(dataset, "reportTime", size)
-            provider_ids = _strings(dataset, "providerId", size)
-            station_ids = _strings(dataset, "stationId", size)
-            providers = _strings(dataset, "dataProvider", size)
-            station_types = _strings(dataset, "stationType", size)
-            restrictions = _numbers(dataset, "restrictedDataLevel", size)
-            pwv = _numbers(dataset, "totalColumnPWV", size)
+        # Public MADIS mesonet files commonly declare both the legacy -9999
+        # sentinel and the NetCDF type fill value. Xarray intentionally masks
+        # both values but emits one SerializationWarning per variable.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"variable .* has multiple fill values .* decoding all values to NaN\.",
+                category=xr.SerializationWarning,
+            )
+            with xr.open_dataset(path, decode_times=False, mask_and_scale=True) as dataset:
+                required = {"latitude", "longitude", "observationTime"}
+                missing = required - set(dataset.variables)
+                if missing:
+                    raise ValueError(f"MADIS mesonet file {path} is missing {sorted(missing)}.")
+                if "recNum" not in dataset.sizes:
+                    raise ValueError(f"MADIS mesonet file {path} has no recNum dimension.")
+                size = int(dataset.sizes["recNum"])
+                latitude = _numbers(dataset, "latitude", size)
+                longitude = _numbers(dataset, "longitude", size)
+                elevation = _numbers(dataset, "elevation", size)
+                observation_epoch = _numbers(dataset, "observationTime", size)
+                received_epoch = _numbers(dataset, "receivedTime", size)
+                report_epoch = _numbers(dataset, "reportTime", size)
+                provider_ids = _strings(dataset, "providerId", size)
+                station_ids = _strings(dataset, "stationId", size)
+                providers = _strings(dataset, "dataProvider", size)
+                station_types = _strings(dataset, "stationType", size)
+                restrictions = _numbers(dataset, "restrictedDataLevel", size)
+                pwv = _numbers(dataset, "totalColumnPWV", size)
 
-            source_values = {
-                name: _numbers(dataset, source_name, size)
-                for name, (source_name, _) in _SOURCE_FIELDS.items()
-            }
-            source_qc = {
-                name: _strings(dataset, qc_name, size)
-                for name, (_, qc_name) in _SOURCE_FIELDS.items()
-            }
-            wind_speed = _numbers(dataset, "windSpeed", size)
-            wind_direction = _numbers(dataset, "windDir", size)
-            wind_speed_qc = _strings(dataset, "windSpeedDD", size)
-            wind_direction_qc = _strings(dataset, "windDirDD", size)
-
-            license_text = str(dataset.attrs.get("license", "")).strip()
-            if license_text:
-                licenses.add(license_text)
-            if "totalColumnPWV" in dataset:
-                variable = dataset["totalColumnPWV"]
-                for key in ("long_name", "units", "standard_name"):
-                    if key in variable.attrs:
-                        pwv_metadata[key] = str(variable.attrs[key])
-
-            for index in range(size):
-                observation_time = _epoch_time(observation_epoch[index])
-                if observation_time is None or not start <= observation_time <= end:
-                    continue
-                received_time = _epoch_time(received_epoch[index])
-                if require_received and (received_time is None or received_time > end):
-                    continue
-                report_time = _epoch_time(report_epoch[index])
-                level = _restriction_level(restrictions[index])
-                if not allow_restricted and level is not None and level > 0:
-                    continue
-                if not (
-                    np.isfinite(latitude[index])
-                    and np.isfinite(longitude[index])
-                    and -90.0 <= latitude[index] <= 90.0
-                    and -180.0 <= longitude[index] <= 180.0
-                ):
-                    continue
-
-                values: dict[str, float] = {}
-                qc: dict[str, str] = {}
-                temperature = source_values["T2M"][index]
-                if (
-                    np.isfinite(temperature)
-                    and 180.0 <= temperature <= 340.0
-                    and _qc_passes(source_qc["T2M"][index])
-                ):
-                    values["T2M"] = float(temperature)
-                    qc["T2M"] = source_qc["T2M"][index]
-                dewpoint = source_values["D2M"][index]
-                if (
-                    np.isfinite(dewpoint)
-                    and 170.0 <= dewpoint <= 330.0
-                    and _qc_passes(source_qc["D2M"][index])
-                ):
-                    values["D2M"] = float(dewpoint)
-                    qc["D2M"] = source_qc["D2M"][index]
-                pressure = source_values["MSLMA"][index]
-                if (
-                    np.isfinite(pressure)
-                    and 80000.0 <= pressure <= 110000.0
-                    and _qc_passes(source_qc["MSLMA"][index])
-                ):
-                    values["MSLMA"] = float(pressure)
-                    qc["MSLMA"] = source_qc["MSLMA"][index]
-
-                speed = wind_speed[index]
-                direction = wind_direction[index]
-                speed_ok = (
-                    np.isfinite(speed)
-                    and 0.0 <= speed <= 150.0
-                    and _qc_passes(wind_speed_qc[index])
-                )
-                direction_ok = (
-                    np.isfinite(direction)
-                    and 0.0 <= direction <= 360.0
-                    and _qc_passes(wind_direction_qc[index])
-                )
-                if speed_ok and (direction_ok or speed == 0.0):
-                    radians = np.deg2rad(direction if direction_ok else 0.0)
-                    values["UGRD10M"] = float(-speed * np.sin(radians))
-                    values["VGRD10M"] = float(-speed * np.cos(radians))
-                    qc["UGRD10M"] = f"speed:{wind_speed_qc[index]},direction:{wind_direction_qc[index]}"
-                    qc["VGRD10M"] = qc["UGRD10M"]
-
-                identity = _record_identity(
-                    providers[index], provider_ids[index], station_ids[index], index
-                )
-                record = {
-                    "identity": identity,
-                    "provider": providers[index],
-                    "provider_id": provider_ids[index],
-                    "station_id": station_ids[index],
-                    "station_type": station_types[index],
-                    "latitude": float(latitude[index]),
-                    "longitude": float(longitude[index]),
-                    "elevation_m": float(elevation[index]) if np.isfinite(elevation[index]) else None,
-                    "observation_time": observation_time,
-                    "report_time": report_time,
-                    "received_time": received_time,
-                    "restricted_data_level": level,
-                    "values": values,
-                    "qc": qc,
-                    "total_column_pwv_cm": float(pwv[index]) if np.isfinite(pwv[index]) and pwv[index] >= 0.0 else None,
+                source_values = {
+                    name: _numbers(dataset, source_name, size)
+                    for name, (source_name, _) in _SOURCE_FIELDS.items()
                 }
-                previous = selected.get(identity)
-                ordering = (observation_time, received_time or observation_time)
-                if previous is None:
-                    selected[identity] = record
-                else:
-                    previous_ordering = (
-                        previous["observation_time"],
-                        previous["received_time"] or previous["observation_time"],
+                source_qc = {
+                    name: _strings(dataset, qc_name, size)
+                    for name, (_, qc_name) in _SOURCE_FIELDS.items()
+                }
+                wind_speed = _numbers(dataset, "windSpeed", size)
+                wind_direction = _numbers(dataset, "windDir", size)
+                wind_speed_qc = _strings(dataset, "windSpeedDD", size)
+                wind_direction_qc = _strings(dataset, "windDirDD", size)
+
+                license_text = str(dataset.attrs.get("license", "")).strip()
+                if license_text:
+                    licenses.add(license_text)
+                if "totalColumnPWV" in dataset:
+                    variable = dataset["totalColumnPWV"]
+                    for key in ("long_name", "units", "standard_name"):
+                        if key in variable.attrs:
+                            pwv_metadata[key] = str(variable.attrs[key])
+
+                for index in range(size):
+                    observation_time = _epoch_time(observation_epoch[index])
+                    if observation_time is None or not start <= observation_time <= end:
+                        continue
+                    received_time = _epoch_time(received_epoch[index])
+                    if require_received and (received_time is None or received_time > end):
+                        continue
+                    report_time = _epoch_time(report_epoch[index])
+                    level = _restriction_level(restrictions[index])
+                    if not allow_restricted and level is not None and level > 0:
+                        continue
+                    if not (
+                        np.isfinite(latitude[index])
+                        and np.isfinite(longitude[index])
+                        and -90.0 <= latitude[index] <= 90.0
+                        and -180.0 <= longitude[index] <= 180.0
+                    ):
+                        continue
+
+                    values: dict[str, float] = {}
+                    qc: dict[str, str] = {}
+                    temperature = source_values["T2M"][index]
+                    if (
+                        np.isfinite(temperature)
+                        and 180.0 <= temperature <= 340.0
+                        and _qc_passes(source_qc["T2M"][index])
+                    ):
+                        values["T2M"] = float(temperature)
+                        qc["T2M"] = source_qc["T2M"][index]
+                    dewpoint = source_values["D2M"][index]
+                    if (
+                        np.isfinite(dewpoint)
+                        and 170.0 <= dewpoint <= 330.0
+                        and _qc_passes(source_qc["D2M"][index])
+                    ):
+                        values["D2M"] = float(dewpoint)
+                        qc["D2M"] = source_qc["D2M"][index]
+                    pressure = source_values["MSLMA"][index]
+                    if (
+                        np.isfinite(pressure)
+                        and 80000.0 <= pressure <= 110000.0
+                        and _qc_passes(source_qc["MSLMA"][index])
+                    ):
+                        values["MSLMA"] = float(pressure)
+                        qc["MSLMA"] = source_qc["MSLMA"][index]
+
+                    speed = wind_speed[index]
+                    direction = wind_direction[index]
+                    speed_ok = (
+                        np.isfinite(speed)
+                        and 0.0 <= speed <= 150.0
+                        and _qc_passes(wind_speed_qc[index])
                     )
-                    if ordering > previous_ordering:
+                    direction_ok = (
+                        np.isfinite(direction)
+                        and 0.0 <= direction <= 360.0
+                        and _qc_passes(wind_direction_qc[index])
+                    )
+                    if speed_ok and (direction_ok or speed == 0.0):
+                        radians = np.deg2rad(direction if direction_ok else 0.0)
+                        values["UGRD10M"] = float(-speed * np.sin(radians))
+                        values["VGRD10M"] = float(-speed * np.cos(radians))
+                        qc["UGRD10M"] = f"speed:{wind_speed_qc[index]},direction:{wind_direction_qc[index]}"
+                        qc["VGRD10M"] = qc["UGRD10M"]
+
+                    identity = _record_identity(
+                        providers[index], provider_ids[index], station_ids[index], index
+                    )
+                    record = {
+                        "identity": identity,
+                        "provider": providers[index],
+                        "provider_id": provider_ids[index],
+                        "station_id": station_ids[index],
+                        "station_type": station_types[index],
+                        "latitude": float(latitude[index]),
+                        "longitude": float(longitude[index]),
+                        "elevation_m": float(elevation[index]) if np.isfinite(elevation[index]) else None,
+                        "observation_time": observation_time,
+                        "report_time": report_time,
+                        "received_time": received_time,
+                        "restricted_data_level": level,
+                        "values": values,
+                        "qc": qc,
+                        "total_column_pwv_cm": float(pwv[index]) if np.isfinite(pwv[index]) and pwv[index] >= 0.0 else None,
+                    }
+                    previous = selected.get(identity)
+                    ordering = (observation_time, received_time or observation_time)
+                    if previous is None:
                         selected[identity] = record
+                    else:
+                        previous_ordering = (
+                            previous["observation_time"],
+                            previous["received_time"] or previous["observation_time"],
+                        )
+                        if ordering > previous_ordering:
+                            selected[identity] = record
 
     provenance = {
         "licenses": sorted(licenses),

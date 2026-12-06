@@ -207,6 +207,74 @@
       }
     },
     {
+      "source_id": "madis_maritime",
+      "source_type": "madis_maritime",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 75,
+        "after_minutes": 0
+      },
+      "options": {
+        "endpoint": "https://madis-data.ncep.noaa.gov",
+        "archive_root": "/madisPublic1/data/archive",
+        "dataset_path": "point/maritime/netcdf",
+        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
+        "channel_indices": {
+          "MSLMA": 121,
+          "T2M": 123,
+          "UGRD10M": 124,
+          "VGRD10M": 125,
+          "D2M": 128
+        },
+        "error_stddevs": {
+          "MSLMA": 150.0,
+          "T2M": 1.2,
+          "D2M": 1.8,
+          "UGRD10M": 2.5,
+          "VGRD10M": 2.5
+        },
+        "surface_level": 20.0,
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 60,
+        "grid_id": "hrrr-conus",
+        "duplication_note": "Disabled by default because reports can overlap NDBC; enable with cross-source duplicate handling."
+      }
+    },
+    {
+      "source_id": "madis_profiler",
+      "source_type": "madis_profiler",
+      "representation": "point",
+      "enabled": false,
+      "required": false,
+      "default_variance": null,
+      "assimilation_window": {
+        "before_minutes": 60,
+        "after_minutes": 0
+      },
+      "options": {
+        "endpoint": "https://madis-data.ncep.noaa.gov",
+        "archive_root": "/madisPublic1/data/archive",
+        "dataset_path": "LDAD/profiler/netCDF",
+        "variables": ["UGRD", "VGRD"],
+        "pressure_levels_hpa": [200, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 825, 850, 875, 900, 925, 950, 975, 1000],
+        "model_level_heights_msl_m": [11784, 9164, 8118, 7185, 6344, 5574, 4865, 4207, 3591, 3012, 2465, 1949, 1701, 1457, 1215, 988, 762, 540, 322, 111],
+        "native_altitude_reference": "agl_plus_station_elevation_to_msl",
+        "maximum_height_difference_m": 300,
+        "error_stddevs": {
+          "UGRD": 3.0,
+          "VGRD": 3.0
+        },
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "request_timeout_seconds": 60,
+        "grid_id": "hrrr-conus"
+      }
+    },
+    {
       "source_id": "ndbc",
       "source_type": "ndbc",
       "representation": "point",
@@ -272,74 +340,6 @@
         "allow_partial_radars": true,
         "download_attempts": 3,
         "download_retry_seconds": 5,
-        "grid_id": "hrrr-conus"
-      }
-    },
-    {
-      "source_id": "madis_maritime",
-      "source_type": "madis_maritime",
-      "representation": "point",
-      "enabled": false,
-      "required": false,
-      "default_variance": null,
-      "assimilation_window": {
-        "before_minutes": 75,
-        "after_minutes": 0
-      },
-      "options": {
-        "endpoint": "https://madis-data.ncep.noaa.gov",
-        "archive_root": "/madisPublic1/data/archive",
-        "dataset_path": "point/maritime/netcdf",
-        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
-        "channel_indices": {
-          "MSLMA": 121,
-          "T2M": 123,
-          "UGRD10M": 124,
-          "VGRD10M": 125,
-          "D2M": 128
-        },
-        "error_stddevs": {
-          "MSLMA": 150.0,
-          "T2M": 1.2,
-          "D2M": 1.8,
-          "UGRD10M": 2.5,
-          "VGRD10M": 2.5
-        },
-        "surface_level": 20.0,
-        "download_attempts": 3,
-        "download_retry_seconds": 5,
-        "request_timeout_seconds": 60,
-        "grid_id": "hrrr-conus",
-        "duplication_note": "Disabled by default because reports can overlap NDBC; enable with cross-source duplicate handling."
-      }
-    },
-    {
-      "source_id": "madis_profiler",
-      "source_type": "madis_profiler",
-      "representation": "point",
-      "enabled": false,
-      "required": false,
-      "default_variance": null,
-      "assimilation_window": {
-        "before_minutes": 60,
-        "after_minutes": 0
-      },
-      "options": {
-        "endpoint": "https://madis-data.ncep.noaa.gov",
-        "archive_root": "/madisPublic1/data/archive",
-        "dataset_path": "LDAD/profiler/netCDF",
-        "variables": ["UGRD", "VGRD"],
-        "pressure_levels_hpa": [200, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 825, 850, 875, 900, 925, 950, 975, 1000],
-        "model_level_heights_msl_m": [11784, 9164, 8118, 7185, 6344, 5574, 4865, 4207, 3591, 3012, 2465, 1949, 1701, 1457, 1215, 988, 762, 540, 322, 111],
-        "native_altitude_reference": "agl_plus_station_elevation_to_msl",
-        "maximum_height_difference_m": 300,
-        "error_stddevs": {
-          "UGRD": 3.0,
-          "VGRD": 3.0
-        },
-        "download_attempts": 3,
-        "download_retry_seconds": 5,
-        "request_timeout_seconds": 60,
         "grid_id": "hrrr-conus"
       }
     },

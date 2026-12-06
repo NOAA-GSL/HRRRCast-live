@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import warnings
 
 import numpy as np
 import xarray as xr
@@ -97,6 +98,8 @@ def _write_mesonet(path: Path) -> None:
         units="centimeters",
         standard_name="atmosphere_water_vapor_content",
     )
+    dataset["latitude"].attrs["missing_value"] = np.float32(-9999.0)
+    dataset["latitude"].encoding["_FillValue"] = np.float32(3.4028235e38)
     dataset.to_netcdf(path, engine="scipy")
 
 
@@ -186,14 +189,20 @@ class MadisMesonetTest(unittest.TestCase):
                     return_value=(coordinates, np.ones(3, dtype=bool)),
                 ),
             ):
-                result = prepare_madis_mesonet_observations(
-                    asset,
-                    ANALYSIS_TIME,
-                    directory / "grid.npz",
-                    normalization_path,
-                    output_path,
-                    _config(),
-                )
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    result = prepare_madis_mesonet_observations(
+                        asset,
+                        ANALYSIS_TIME,
+                        directory / "grid.npz",
+                        normalization_path,
+                        output_path,
+                        _config(),
+                    )
+
+            self.assertFalse(
+                any(isinstance(item.message, xr.SerializationWarning) for item in caught)
+            )
 
             self.assertTrue(output_path.is_file())
             restored = PointObservationSet.load_npz(output_path)
