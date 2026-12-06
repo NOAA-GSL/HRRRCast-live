@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import URLError
+import warnings
 
 import numpy as np
 import xarray as xr
@@ -17,6 +18,7 @@ from observations.config import AssimilationWindowConfig, ObservationSourceConfi
 from observations.schema import ObservationKind, PointObservationSet
 from observations.sources.madis_acars import (
     MadisAcarsAsset,
+    MadisAcarsAvailabilityError,
     download_madis_acars,
     find_local_madis_acars,
     prepare_madis_acars_observations,
@@ -116,8 +118,11 @@ def _write_acars(path: Path) -> None:
             "windSpeedDD": ("recNum", np.asarray([b"V", b"V", b"V", b"V"], dtype="S1")),
             "tailNumber": ("recNum", np.asarray([b"T1", b"T2", b"T3", b"T4"], dtype="S2")),
             "flight": ("recNum", np.asarray([b"F1", b"F2", b"F3", b"F4"], dtype="S2")),
+            "vertAccel": ("recNum", np.asarray([1.0, 2.0, 3.0, 4.0], np.float32)),
         }
     )
+    dataset["vertAccel"].attrs["missing_value"] = np.float32(0.0)
+    dataset["vertAccel"].encoding["_FillValue"] = np.float32(99999.0)
     dataset.to_netcdf(path, engine="scipy")
 
 
@@ -215,14 +220,20 @@ class MadisAcarsTest(unittest.TestCase):
                     side_effect=fake_project,
                 ),
             ):
-                result = prepare_madis_acars_observations(
-                    asset,
-                    ANALYSIS_TIME,
-                    directory / "grid.npz",
-                    normalization_path,
-                    output_path,
-                    _config(),
-                )
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    result = prepare_madis_acars_observations(
+                        asset,
+                        ANALYSIS_TIME,
+                        directory / "grid.npz",
+                        normalization_path,
+                        output_path,
+                        _config(),
+                    )
+
+            self.assertFalse(
+                any(isinstance(item.message, xr.SerializationWarning) for item in caught)
+            )
 
             self.assertTrue(output_path.is_file())
             restored = PointObservationSet.load_npz(output_path)
@@ -260,6 +271,31 @@ class MadisAcarsTest(unittest.TestCase):
     def test_pressure_altitude_conversion_matches_standard_atmosphere_reference_points(self) -> None:
         self.assertAlmostEqual(_pressure_from_pressure_altitude_meters(0.0), 101325.0, places=1)
         self.assertAlmostEqual(_pressure_from_pressure_altitude_meters(11000.0), 22632.1, places=0)
+
+    def test_prepare_reports_normal_unavailability_when_no_reports_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_name:
+            directory = Path(directory_name)
+            raw_path = directory / "acars.nc"
+            normalization_path = directory / "normalization.nc"
+            _write_acars(raw_path)
+            _write_normalization(normalization_path)
+            asset = MadisAcarsAsset(
+                (raw_path,),
+                (raw_path.as_uri(),),
+                datetime(2024, 5, 7, tzinfo=UTC),
+            )
+
+            with self.assertRaisesRegex(
+                MadisAcarsAvailabilityError, "No causally available"
+            ):
+                prepare_madis_acars_observations(
+                    asset,
+                    datetime(2024, 5, 8, tzinfo=UTC),
+                    directory / "grid.npz",
+                    normalization_path,
+                    directory / "prepared.npz",
+                    _config(),
+                )
 
 
 if __name__ == "__main__":

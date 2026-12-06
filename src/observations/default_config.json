@@ -175,7 +175,7 @@
       "source_id": "madis_acars",
       "source_type": "madis_acars",
       "representation": "point",
-      "enabled": false,
+      "enabled": true,
       "required": false,
       "default_variance": null,
       "assimilation_window": {
@@ -202,15 +202,14 @@
         "request_timeout_seconds": 60,
         "username_env": "MADIS_USERNAME",
         "password_env": "MADIS_PASSWORD",
-        "grid_id": "hrrr-conus",
-        "availability_note": "Disabled by default because archival coverage/public access can vary by period. Enable explicitly when ACARS archive access is confirmed."
+        "grid_id": "hrrr-conus"
       }
     },
     {
       "source_id": "madis_maritime",
       "source_type": "madis_maritime",
       "representation": "point",
-      "enabled": false,
+      "enabled": true,
       "required": false,
       "default_variance": null,
       "assimilation_window": {
@@ -240,15 +239,14 @@
         "download_attempts": 3,
         "download_retry_seconds": 5,
         "request_timeout_seconds": 60,
-        "grid_id": "hrrr-conus",
-        "duplication_note": "Disabled by default because reports can overlap NDBC; enable with cross-source duplicate handling."
+        "grid_id": "hrrr-conus"
       }
     },
     {
       "source_id": "madis_profiler",
       "source_type": "madis_profiler",
       "representation": "point",
-      "enabled": false,
+      "enabled": true,
       "required": false,
       "default_variance": null,
       "assimilation_window": {
@@ -308,7 +306,8 @@
         "download_attempts": 3,
         "download_retry_seconds": 5,
         "request_timeout_seconds": 30,
-        "grid_id": "hrrr-conus"
+        "grid_id": "hrrr-conus",
+        "duplication_note": "Disabled by default because reports can overlap madis maritime; enable with cross-source duplicate handling."
       }
     },
     {

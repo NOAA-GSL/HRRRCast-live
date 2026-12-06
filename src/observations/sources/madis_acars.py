@@ -14,6 +14,7 @@ import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+import warnings
 
 import numpy as np
 import xarray as xr
@@ -401,7 +402,17 @@ def _read_reports(
     for path in paths:
         if not path.is_file():
             raise FileNotFoundError(f"MADIS ACARS NetCDF does not exist: {path}.")
-        with xr.open_dataset(path, decode_times=False, mask_and_scale=True) as dataset:
+        # Public MADIS ACARS files can define both 0 and 99999 as fill values
+        # for vertAccel. Xarray correctly masks both but otherwise emits this
+        # benign warning once for every hourly file.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"variable 'vertAccel' has multiple fill values .* decoding all values to NaN\.",
+                category=xr.SerializationWarning,
+            )
+            dataset = xr.open_dataset(path, decode_times=False, mask_and_scale=True)
+        with dataset:
             required = {
                 "latitude",
                 "longitude",
@@ -588,7 +599,10 @@ def prepare_madis_acars_observations(
         maximum_pressure_difference_hpa,
     )
     if not reports:
-        raise ValueError("No causally available MADIS ACARS reports are in the window.")
+        raise MadisAcarsAvailabilityError(
+            "No causally available MADIS ACARS reports passed time, QC, and "
+            "pressure-level selection."
+        )
 
     target_latitudes, target_longitudes = load_hrrr_grid(hrrr_grid_path)
     latitudes = np.asarray([report["latitude"] for report in reports], dtype=np.float64)
@@ -599,7 +613,9 @@ def prepare_madis_acars_observations(
     reports = [report for report, keep in zip(reports, on_grid) if keep]
     coordinates = coordinates[on_grid]
     if not reports:
-        raise ValueError("No selected MADIS ACARS reports are inside the HRRR domain.")
+        raise MadisAcarsAvailabilityError(
+            "No selected MADIS ACARS reports are inside the HRRR domain."
+        )
 
     locations: dict[int, list[list[float]]] = {}
     physical_values: dict[int, list[float]] = {}
@@ -643,7 +659,9 @@ def prepare_madis_acars_observations(
             )
 
     if not physical_values:
-        raise ValueError("No QC-passing MADIS ACARS values mapped to model levels.")
+        raise MadisAcarsAvailabilityError(
+            "No QC-passing MADIS ACARS values mapped to model levels."
+        )
 
     point_locations = {
         channel: np.asarray(channel_locations, dtype=np.float32)

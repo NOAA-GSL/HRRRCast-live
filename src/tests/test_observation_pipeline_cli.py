@@ -1,5 +1,6 @@
 """Tests for multi-source observation retrieval and preparation."""
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from get_obs import _download_source, download_observations
 from make_obs import _prepare_source, prepare_observations
 from observations import DEFAULT_OBSERVATION_CONFIG, ObservationPipelineConfig
-from observations.sources import NdbcAvailabilityError
+from observations.sources import MadisAcarsAvailabilityError, NdbcAvailabilityError
 
 
 class ObservationPipelineCliTest(unittest.TestCase):
@@ -121,6 +122,46 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 "ndbc_obs.npz",
             ],
         )
+
+    def test_optional_acars_unavailability_is_logged_without_traceback(self) -> None:
+        def fake_prepare(**kwargs):
+            if kwargs["source_config"].source_id == "madis_acars":
+                raise MadisAcarsAvailabilityError(
+                    "No causally available MADIS ACARS reports passed selection."
+                )
+
+        default_config = ObservationPipelineConfig.load_json(
+            DEFAULT_OBSERVATION_CONFIG
+        )
+        acars_config = ObservationPipelineConfig(
+            tuple(
+                replace(source, enabled=source.source_id == "madis_acars")
+                for source in default_config.sources
+            )
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch(
+                    "make_obs.ObservationPipelineConfig.load_json",
+                    return_value=acars_config,
+                ),
+                patch("make_obs._prepare_source", side_effect=fake_prepare),
+                self.assertLogs("make_obs", level="WARNING") as captured,
+            ):
+                output_paths = prepare_observations(
+                    "normalization.nc",
+                    "2024-05-06T23",
+                    hrrr_grid_file="hrrr.grib2",
+                    base_dir=directory,
+                    output_dir=directory,
+                    config_path=DEFAULT_OBSERVATION_CONFIG,
+                )
+
+        self.assertNotIn("madis_acars", output_paths)
+        messages = "\n".join(captured.output)
+        self.assertIn("Skipping optional observation source madis_acars", messages)
+        self.assertIn("No causally available MADIS ACARS", messages)
+        self.assertNotIn("Traceback", messages)
 
     def test_explicit_source_limits_processing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
