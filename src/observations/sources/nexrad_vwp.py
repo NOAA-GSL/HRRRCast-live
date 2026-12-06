@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import importlib
 import json
 import logging
 import os
@@ -23,6 +24,10 @@ import re
 import shutil
 import time
 from typing import Any, Mapping, Protocol, Sequence
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import xarray as xr
@@ -64,6 +69,87 @@ class ObjectStore(Protocol):
     def info(self, path: str) -> Mapping[str, Any]: ...
 
     def open(self, path: str, mode: str = "rb") -> Any: ...
+
+
+class _PublicS3HttpsStore:
+    """Minimal public-S3 client using direct, bounded HTTPS requests."""
+
+    def __init__(self, bucket: str, timeout_seconds: float) -> None:
+        self.bucket = bucket
+        self.timeout_seconds = timeout_seconds
+        self.endpoint = f"https://{bucket}.s3.amazonaws.com"
+
+    def _key(self, path: str) -> str:
+        prefix = f"{self.bucket}/"
+        return path[len(prefix) :] if path.startswith(prefix) else path.lstrip("/")
+
+    def _request(self, url: str, *, method: str = "GET") -> Any:
+        request = Request(
+            url,
+            method=method,
+            headers={"User-Agent": "HRRRCast-live NEXRAD VWP retrieval"},
+        )
+        try:
+            return urlopen(request, timeout=self.timeout_seconds)
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise FileNotFoundError(url) from exc
+            raise OSError(f"Public S3 request failed with HTTP {exc.code}: {url}") from exc
+        except URLError as exc:
+            raise OSError(f"Unable to connect to public S3 endpoint {url}: {exc.reason}") from exc
+
+    def ls(self, path: str, detail: bool = False) -> Sequence[Any]:
+        prefix = self._key(path)
+        entries: list[dict[str, Any]] = []
+        continuation: str | None = None
+        while True:
+            parameters = {"list-type": "2", "prefix": prefix, "max-keys": "1000"}
+            if continuation is not None:
+                parameters["continuation-token"] = continuation
+            url = f"{self.endpoint}/?{urlencode(parameters)}"
+            with self._request(url) as response:
+                try:
+                    root = ET.fromstring(response.read())
+                except ET.ParseError as exc:
+                    raise OSError(f"Invalid XML returned by public S3 listing {url}.") from exc
+            namespace = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+            for item in root.findall("s3:Contents", namespace):
+                key = item.findtext("s3:Key", namespaces=namespace)
+                if key is None:
+                    continue
+                entries.append(
+                    {
+                        "name": f"{self.bucket}/{key}",
+                        "LastModified": item.findtext("s3:LastModified", namespaces=namespace),
+                        "Size": int(item.findtext("s3:Size", "0", namespace)),
+                        "ETag": item.findtext("s3:ETag", namespaces=namespace),
+                    }
+                )
+            if root.findtext("s3:IsTruncated", "false", namespace).lower() != "true":
+                break
+            continuation = root.findtext("s3:NextContinuationToken", namespaces=namespace)
+            if not continuation:
+                raise OSError("Truncated public S3 listing omitted its continuation token.")
+        if detail:
+            return entries
+        return [str(entry["name"]) for entry in entries]
+
+    def info(self, path: str) -> Mapping[str, Any]:
+        key = self._key(path)
+        url = f"{self.endpoint}/{quote(key, safe='/')}"
+        with self._request(url, method="HEAD") as response:
+            return {
+                "name": f"{self.bucket}/{key}",
+                "LastModified": response.headers.get("Last-Modified"),
+                "Size": int(response.headers.get("Content-Length", "0")),
+                "ETag": response.headers.get("ETag"),
+            }
+
+    def open(self, path: str, mode: str = "rb") -> Any:
+        if mode != "rb":
+            raise ValueError("The public NEXRAD S3 store supports only binary reads.")
+        key = self._key(path)
+        return self._request(f"{self.endpoint}/{quote(key, safe='/')}")
 
 
 class NexradVwpAvailabilityError(RuntimeError):
@@ -285,6 +371,27 @@ def _listing(filesystem: ObjectStore, prefix: str) -> Sequence[Any]:
         return filesystem.ls(prefix)
 
 
+def _create_anonymous_s3_filesystem(timeout_seconds: float) -> ObjectStore:
+    """Create anonymous S3 access with bounded connection and read waits."""
+    try:
+        s3fs = importlib.import_module("s3fs")
+    except ImportError as exc:
+        raise ImportError(
+            "NEXRAD VWP retrieval requires 's3fs' (install s3fs); access is "
+            "anonymous and needs no AWS credentials."
+        ) from exc
+    return s3fs.S3FileSystem(
+        anon=True,
+        config_kwargs={
+            "connect_timeout": timeout_seconds,
+            "read_timeout": timeout_seconds,
+            # The caller owns retries. Avoid multiplying each configured
+            # attempt by botocore's otherwise invisible retry loop.
+            "retries": {"max_attempts": 0},
+        },
+    )
+
+
 def find_nearest_vwp(
     filesystem: ObjectStore,
     analysis_time: datetime,
@@ -315,7 +422,7 @@ def find_nearest_vwp(
         prefix = f"{_BUCKET}/{archive_id}_{_PRODUCT}_{day:%Y_%m_%d}"
         try:
             listed = _listing(filesystem, prefix)
-        except (FileNotFoundError, OSError):
+        except FileNotFoundError:
             continue
         for item in listed:
             if isinstance(item, Mapping):
@@ -506,20 +613,33 @@ def download_nexrad_vwp(
     radars = _configured_radars(config)
     attempts = int(config.options.get("download_attempts", 3))
     retry_seconds = float(config.options.get("download_retry_seconds", 5.0))
+    timeout_seconds = float(config.options.get("request_timeout_seconds", 30.0))
     cutoff_minutes = float(
         config.options.get("availability_cutoff_minutes_before_analysis", 0.0)
     )
-    if attempts < 1 or retry_seconds < 0.0 or cutoff_minutes < 0.0:
-        raise ValueError("Invalid NEXRAD VWP retry or availability-cutoff settings.")
+    if (
+        attempts < 1
+        or not np.isfinite(retry_seconds)
+        or retry_seconds < 0.0
+        or not np.isfinite(timeout_seconds)
+        or timeout_seconds <= 0.0
+        or not np.isfinite(cutoff_minutes)
+        or cutoff_minutes < 0.0
+    ):
+        raise ValueError(
+            "NEXRAD VWP retry delays and availability cutoffs must be finite and "
+            "non-negative; request_timeout_seconds must be finite and positive."
+        )
     if filesystem is None:
-        try:
-            import s3fs
-        except ImportError as exc:
-            raise ImportError(
-                "NEXRAD VWP retrieval requires 's3fs' (install s3fs); access is "
-                "anonymous and needs no AWS credentials."
-            ) from exc
-        filesystem = s3fs.S3FileSystem(anon=True)
+        backend = str(config.options.get("object_store_backend", "https")).lower()
+        if backend == "https":
+            filesystem = _PublicS3HttpsStore(_BUCKET, timeout_seconds)
+        elif backend == "s3fs":
+            filesystem = _create_anonymous_s3_filesystem(timeout_seconds)
+        else:
+            raise ValueError(
+                "NEXRAD VWP object_store_backend must be 'https' or 's3fs'."
+            )
 
     analysis = as_utc(analysis_time)
     cutoff = analysis - timedelta(minutes=cutoff_minutes)
@@ -550,7 +670,13 @@ def download_nexrad_vwp(
                 break
             except (OSError, RuntimeError) as exc:
                 last_error = exc
-                if attempt < attempts and retry_seconds:
+                if attempt == attempts:
+                    raise RuntimeError(
+                        f"Unable to query the NEXRAD VWP S3 archive for radar "
+                        f"{configured_id} after {attempts} attempts. Check outbound "
+                        f"HTTPS access to {_BUCKET}.s3.amazonaws.com."
+                    ) from exc
+                if retry_seconds:
                     time.sleep(retry_seconds)
         else:
             pass

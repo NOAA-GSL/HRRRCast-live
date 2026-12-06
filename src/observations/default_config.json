@@ -314,7 +314,7 @@
       "source_id": "nexrad_vwp",
       "source_type": "nexrad_vwp",
       "representation": "point",
-      "enabled": false,
+      "enabled": true,
       "required": false,
       "default_variance": null,
       "assimilation_window": {
@@ -337,8 +337,10 @@
         "availability_cutoff_minutes_before_analysis": 0,
         "require_publication_time": true,
         "allow_partial_radars": true,
+        "object_store_backend": "https",
         "download_attempts": 3,
         "download_retry_seconds": 5,
+        "request_timeout_seconds": 30,
         "grid_id": "hrrr-conus"
       }
     },

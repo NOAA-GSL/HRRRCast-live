@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +23,7 @@ from observations.sources.nexrad_vwp import (
     NexradVwpDecodingError,
     NexradVwpLevel,
     _DecodedVwp,
+    _create_anonymous_s3_filesystem,
     _parse_vad_table,
     _vad_radar_from_path,
     _vad_time_from_path,
@@ -42,6 +45,7 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         "radar_ids": ["KJAX", "KATL"],
         "download_attempts": 2,
         "download_retry_seconds": 0.0,
+        "request_timeout_seconds": 12.0,
         "require_publication_time": True,
         "allow_partial_radars": True,
         "variables": ["UGRD", "VGRD"],
@@ -107,6 +111,64 @@ class FakeStore:
 
 
 class NexradVwpTest(unittest.TestCase):
+    def test_anonymous_s3_requests_have_bounded_waits(self) -> None:
+        constructor_calls: list[dict[str, object]] = []
+
+        class FakeS3FileSystem:
+            def __init__(self, **kwargs: object) -> None:
+                constructor_calls.append(kwargs)
+
+        fake_module = SimpleNamespace(S3FileSystem=FakeS3FileSystem)
+        with patch.dict(sys.modules, {"s3fs": fake_module}):
+            filesystem = _create_anonymous_s3_filesystem(12.0)
+
+        self.assertIsInstance(filesystem, FakeS3FileSystem)
+        self.assertEqual(
+            constructor_calls,
+            [
+                {
+                    "anon": True,
+                    "config_kwargs": {
+                        "connect_timeout": 12.0,
+                        "read_timeout": 12.0,
+                        "retries": {"max_attempts": 0},
+                    },
+                }
+            ],
+        )
+
+    def test_discovery_does_not_treat_connection_failure_as_missing_data(self) -> None:
+        class OfflineStore(FakeStore):
+            def ls(self, prefix: str, detail: bool = False) -> list[object]:
+                self.prefixes.append(prefix)
+                raise OSError("connection timed out")
+
+        store = OfflineStore([], {})
+        with self.assertRaisesRegex(OSError, "connection timed out"):
+            find_nearest_vwp(
+                store,
+                ANALYSIS_TIME,
+                radar_id="KJAX",
+                before_minutes=20,
+                after_minutes=0,
+                availability_cutoff=ANALYSIS_TIME,
+            )
+
+    def test_download_stops_after_archive_connection_retries(self) -> None:
+        class OfflineStore(FakeStore):
+            def ls(self, prefix: str, detail: bool = False) -> list[object]:
+                self.prefixes.append(prefix)
+                raise OSError("connection timed out")
+
+        store = OfflineStore([], {})
+        with tempfile.TemporaryDirectory() as directory_name:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Check outbound HTTPS access",
+            ):
+                download_nexrad_vwp(ANALYSIS_TIME, directory_name, _config(), store)
+        self.assertEqual(len(store.prefixes), 2)
+
     def test_official_key_parser(self) -> None:
         path = f"{BUCKET}/JAX_NVW_2024_05_06_23_29_59"
         self.assertEqual(_vad_radar_from_path(path), "JAX")
