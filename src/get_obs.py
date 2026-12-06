@@ -17,10 +17,13 @@ from observations.sources import (
     AscatAvailabilityError,
     GoesWindsAvailabilityError,
     MadisAcarsAvailabilityError,
+    MadisMesonetAvailabilityError,
     MadisProfilerAvailabilityError,
     MadisMaritimeAvailabilityError,
     MetarAvailabilityError,
     MadisRadiosondeAvailabilityError,
+    NdbcAvailabilityError,
+    NexradVwpAvailabilityError,
     download_madis_acars,
     download_madis_profiler,
     download_madis_maritime,
@@ -166,11 +169,14 @@ def download_observations(
                 (
                     MetarAvailabilityError,
                     MadisRadiosondeAvailabilityError,
+                    MadisMesonetAvailabilityError,
                     MadisAcarsAvailabilityError,
                     MadisProfilerAvailabilityError,
                     MadisMaritimeAvailabilityError,
                     AscatAvailabilityError,
                     GoesWindsAvailabilityError,
+                    NdbcAvailabilityError,
+                    NexradVwpAvailabilityError,
                 ),
             ):
                 LOGGER.warning(

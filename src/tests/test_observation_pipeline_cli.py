@@ -9,6 +9,7 @@ from unittest.mock import patch
 from get_obs import _download_source, download_observations
 from make_obs import _prepare_source, prepare_observations
 from observations import DEFAULT_OBSERVATION_CONFIG, ObservationPipelineConfig
+from observations.sources import NdbcAvailabilityError
 
 
 class ObservationPipelineCliTest(unittest.TestCase):
@@ -48,6 +49,32 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 "ndbc",
             ],
         )
+
+    def test_optional_ndbc_unavailability_is_logged_without_traceback(self) -> None:
+        def fake_download(analysis_time, output_directory, source_config):
+            if source_config.source_id == "ndbc":
+                raise NdbcAvailabilityError(
+                    "No NDBC reports are inside the configured assimilation window."
+                )
+            return SimpleNamespace(
+                path=Path(output_directory) / f"{source_config.source_id}.raw"
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("get_obs._download_source", side_effect=fake_download), self.assertLogs(
+                "get_obs", level="WARNING"
+            ) as captured:
+                assets = download_observations(
+                    "2024-05-06T23",
+                    base_dir=directory,
+                    config_path=DEFAULT_OBSERVATION_CONFIG,
+                )
+
+        self.assertNotIn("ndbc", assets)
+        messages = "\n".join(captured.output)
+        self.assertIn("Skipping optional observation source ndbc", messages)
+        self.assertIn("No NDBC reports are inside", messages)
+        self.assertNotIn("Traceback", messages)
 
     def test_prepares_all_enabled_sources_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

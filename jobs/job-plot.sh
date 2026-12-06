@@ -47,4 +47,4 @@ fi
 
 echo "In plot, init_time=${INIT_TIME}, lead_hour=${LEAD_HOUR}, TASK_ID=${TASK_ID}, MEMBER_RANGE=${MEMBER_RANGE}"
 
-python3 ${PACKAGEROOT}/src/plot.py ${INIT_TIME} ${LEAD_HOUR} --members ${MEMBER_RANGE} --forecast_dir ${DATAROOT} --output_dir ${DATAROOT}
+python3 ${PACKAGEROOT}/src/plot.py ${INIT_TIME} ${LEAD_HOUR} --members ${MEMBER_RANGE} --forecast_dir ${DATAROOT} --output_dir ${DATAROOT} --observation_dir ${DATAROOT}

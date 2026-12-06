@@ -101,7 +101,7 @@ python src/fcst.py <model_path> <inittime> <lead_hours> --members 0-2 --output_d
 
 #### Plotting
 
-To plot the forecast output for all hours 1 to N for each member:
+To plot the forecast output for all hours 0 to N for each member:
 
 ```bash
 python src/plot.py <inittime> <lead_hour> --members 0-2 --forecast_dir <forecast_dir> --output_dir <output_dir>
@@ -112,8 +112,12 @@ python src/plot.py <inittime> <lead_hour> --members 0-2 --forecast_dir <forecast
 - `--members`: List or range of member IDs (e.g., `0-2 4 pmm`)
 - `--forecast_dir`: Directory containing forecast files (default: `./`)
 - `--output_dir`: Output directory for plots (default: `./`)
+- `--observation_dir`: Base directory containing prepared `YYYYMMDD/HH/*_obs.npz` archives. Matching point observations and dense-observation contours are overlaid on hour-0 member and average plots only (not spread or probability products).
+- `--observation_norm_file`: Optional normalization NetCDF override for converting prepared observations back to physical units. By default, the archive's recorded file is used when available, otherwise `net-diffusion/normalize-stats.nc` is used.
 
-**Note:** This will generate plots for all hours from 1 to `lead_hour` (inclusive) for each member, saving each hour's plots in a separate subdirectory.
+For example, add `--observation_dir <prepared_obs_dir>` to compare the assimilated hour-0 analysis against the observations used by data assimilation. GOES ABI channels are skipped because they do not have corresponding forecast variables; MRMS is drawn as labeled REFC contours, and matching point values are drawn as colored markers.
+
+**Note:** This will generate plots for all hours from 0 to `lead_hour` (inclusive) for each member, saving each hour's plots in a separate subdirectory.
 
 #### GRIB2 Output (default)
 

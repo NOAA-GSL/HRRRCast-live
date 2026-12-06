@@ -20,6 +20,7 @@ import logging
 import os
 import sys
 from datetime import timedelta
+from pathlib import Path
 from typing import List, Optional
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
@@ -39,6 +40,7 @@ except ImportError:
 import utils
 from utils import setup_logging
 from cf_attributes import VARIABLE_METADATA
+from observations.plotting import ObservationOverlay
 
 logger = None
 
@@ -101,13 +103,17 @@ class ForecastPlotterConfig:
         self.probability_fill_contours = False
         self.probability_label_fontsize = 6
         self.probability_label_outline_width = 1.25
+        self.observation_directory = None
+        self.observation_normalization_file = None
 
 
 class ForecastPlotter:
     """Handles forecast data visualization."""
     
-    def __init__(self, config: ForecastPlotterConfig):
+    def __init__(self, config: ForecastPlotterConfig,
+                 observation_overlay: Optional[ObservationOverlay] = None):
         self.config = config
+        self.observation_overlay = observation_overlay
         self.use_cartopy = CARTOPY_AVAILABLE
         if not self.use_cartopy:
             logger.warning("Cartopy not available, using simple plotting")
@@ -341,6 +347,20 @@ class ForecastPlotter:
                            cmap=cmap, norm=norm, extend='both')
         else:
             im = ax.contourf(lons, lats, data, levels=20, cmap=cmap, vmin=vmin, vmax=vmax, extend='both')
+
+        observation_count = 0
+        if self.observation_overlay is not None and not is_probability:
+            observation_count = self.observation_overlay.add_to_axes(
+                ax,
+                var_name=base_var_name,
+                level=level,
+                grid_latitudes=lats,
+                grid_longitudes=lons,
+                cmap=cmap,
+                norm=norm,
+                vmin=vmin,
+                vmax=vmax,
+            )
         
         # A line-only probability ContourSet may contain just one level for
         # sparse APCP/CIN fields. Such a set has only one colorbar boundary and
@@ -374,7 +394,8 @@ class ForecastPlotter:
         
         # Set title
         level_str = f" at {level} hPa" if level is not None else ""
-        title = f"{long_name}{level_str}{title_suffix}"
+        observation_str = f"\nObservations overlaid: {observation_count:,}" if observation_count else ""
+        title = f"{long_name}{level_str}{title_suffix}{observation_str}"
         ax.set_title(title, fontsize=12, fontweight='bold')
         
         # Set labels
@@ -509,16 +530,21 @@ class ForecastPlotter:
                 # Get colormap from VARIABLE_METADATA
                 var_meta = VARIABLE_METADATA.get(var_display, {})
                 cmap = var_meta.get('cmap', self.config.cmap_default)
+                norm = None
+                vmin = float(np.nanmin(data))
+                vmax = float(np.nanmax(data))
                 
                 # Special handling for REFC/APCP
                 if var_display == 'REFC':
-                    cmap_refc, norm_refc, *_ = self.get_refc_cmap()
+                    cmap_refc, norm_refc, vmin, vmax = self.get_refc_cmap()
+                    cmap, norm = cmap_refc, norm_refc
                     im = axes[i].contourf(
                         lons, lats, data, levels=norm_refc.boundaries,
                         cmap=cmap_refc, norm=norm_refc, extend='both'
                     )
                 elif var_display in ('APCP', 'APCP_TOTAL'):
-                    cmap_apcp, norm_apcp, *_ = self.get_apcp_cmap()
+                    cmap_apcp, norm_apcp, vmin, vmax = self.get_apcp_cmap()
+                    cmap, norm = cmap_apcp, norm_apcp
                     im = axes[i].contourf(
                         lons, lats, data, levels=norm_apcp.boundaries,
                         cmap=cmap_apcp, norm=norm_apcp, extend='both'
@@ -528,9 +554,24 @@ class ForecastPlotter:
                 
                 # Add colorbar
                 plt.colorbar(im, ax=axes[i], shrink=0.4)
+
+                observation_count = 0
+                if self.observation_overlay is not None:
+                    observation_count = self.observation_overlay.add_to_axes(
+                        axes[i],
+                        var_name=var_display,
+                        level=level,
+                        grid_latitudes=lats,
+                        grid_longitudes=lons,
+                        cmap=cmap,
+                        norm=norm,
+                        vmin=vmin,
+                        vmax=vmax,
+                    )
                 
                 # Set title
-                axes[i].set_title(f"{title}\nForecast: {timestamp_str} + {lead_hour}h", 
+                observation_str = f"\nObservations: {observation_count:,}" if observation_count else ""
+                axes[i].set_title(f"{title}\nForecast: {timestamp_str} + {lead_hour}h{observation_str}",
                                 fontsize=10, fontweight='bold')
                 axes[i].grid(True, alpha=0.3)
             
@@ -554,7 +595,19 @@ def plot_lead_hour(h, ds_path, init_datetime, init_year, init_month, init_day, i
     config = ForecastPlotterConfig()
     for k, v in config_dict.items():
         setattr(config, k, v)
-    plotter = ForecastPlotter(config)
+    observation_overlay = None
+    if (
+        h == 0
+        and product_kind in {"member", "avg"}
+        and config.observation_directory
+    ):
+        observation_directory = Path(config.observation_directory) / date_str
+        observation_overlay = ObservationOverlay.from_directory(
+            observation_directory,
+            init_datetime,
+            normalization_file=config.observation_normalization_file,
+        )
+    plotter = ForecastPlotter(config, observation_overlay)
     ds = xr.open_dataset(ds_path, decode_timedelta=True)
     try:
         valid_datetime = init_datetime + timedelta(hours=h)
@@ -576,7 +629,9 @@ def plot_forecast_data(datetime_str: str,
                       lead_hour: str, member: str,
                       zoom_extent: Optional[tuple] = None,
                       forecast_dir: str = "./", output_dir: str = "./",
-                      probability_fill_contours: bool = False):
+                      probability_fill_contours: bool = False,
+                      observation_directory: Optional[str] = None,
+                      observation_normalization_file: Optional[str] = None):
     """Main plotting function. Plots all hours from 1 to lead_hour (inclusive) in parallel."""
     try:
         # Validate inputs
@@ -595,6 +650,8 @@ def plot_forecast_data(datetime_str: str,
         config = ForecastPlotterConfig()
         config.zoom_extent = zoom_extent
         config.probability_fill_contours = probability_fill_contours
+        config.observation_directory = observation_directory
+        config.observation_normalization_file = observation_normalization_file
         config_dict = config.__dict__
         
         n_workers = lead_hour_int + 1
@@ -637,6 +694,22 @@ def parse_arguments():
     parser.add_argument("--members", nargs='+', required=True, help="List/range of member IDs or products (e.g., 0-2 4 avg spr prob)")
     parser.add_argument("--forecast_dir", default="./", help="Directory containing forecast files")
     parser.add_argument("--output_dir", default="./", help="Output directory for plots")
+    parser.add_argument(
+        "--observation_dir",
+        default=None,
+        help=(
+            "Base directory containing YYYYMMDD/HH/*_obs.npz prepared observation "
+            "archives. Matching observations are overlaid on lead-hour 0 plots only."
+        ),
+    )
+    parser.add_argument(
+        "--observation_norm_file",
+        default=None,
+        help=(
+            "Optional normalization NetCDF override used to convert prepared "
+            "observations back to physical units."
+        ),
+    )
     parser.add_argument(
         "--lat-range",
         dest="lat_range",
@@ -714,6 +787,8 @@ def main():
                 forecast_dir=args.forecast_dir,
                 output_dir=args.output_dir,
                 probability_fill_contours=args.prob_fill_contours,
+                observation_directory=args.observation_dir,
+                observation_normalization_file=args.observation_norm_file,
             )
     except Exception as e:
         logger.error(f"Application failed: {e}")
