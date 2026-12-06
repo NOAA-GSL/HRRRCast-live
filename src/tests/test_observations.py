@@ -417,7 +417,7 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
             self.assertTrue(output_path.is_file())
             self.assertNotIn(3 * 20 + MODEL_PRESSURE_LEVELS.index(800), observations.channels)
 
-    def test_prepare_converts_pa_pressure_and_spfh_to_model_kg_per_kg(self) -> None:
+    def test_prepare_converts_dewpoint_depression_to_model_spfh(self) -> None:
         analysis_time = datetime(2024, 5, 6, 23, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory_name:
             directory = Path(directory_name)
@@ -430,13 +430,22 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
                     "synTime": (("recNum",), np.asarray([analysis_time.timestamp()])),
                     "prMan": (
                         ("recNum", "manLevel"),
-                        np.asarray([[100_000.0, 90_000.0, 80_000.0]], dtype=np.float32),
-                        {"units": "Pa"},
+                        np.asarray([[1000.0, 900.0, 800.0]], dtype=np.float32),
+                        {"units": "hectopascal"},
+                    ),
+                    "tpMan": (
+                        ("recNum", "manLevel"),
+                        np.asarray([[290.0, 285.0, 275.0]], dtype=np.float32),
+                        {"units": "kelvin"},
+                    ),
+                    "tpManDD": (
+                        ("recNum", "manLevel"),
+                        np.asarray([[b"S", b"S", b"S"]], dtype="S1"),
                     ),
                     "tdMan": (
                         ("recNum", "manLevel"),
-                        np.asarray([[290.0, 280.0, 270.0]], dtype=np.float32),
-                        {"units": "K"},
+                        np.asarray([[0.0, 5.0, 5.0]], dtype=np.float32),
+                        {"units": "kelvin", "long_name": "Dew Point Depression - Mandatory level"},
                     ),
                     "tdManDD": (
                         ("recNum", "manLevel"),
@@ -483,6 +492,10 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
             self.assertEqual(
                 observations.metadata.attributes["physical_units"]["SPFH"],
                 "kg kg-1",
+            )
+            self.assertEqual(
+                observations.metadata.attributes["moisture_conversion"],
+                "tdMan dewpoint depression subtracted from tpMan",
             )
             self.assertNotIn(5 * 20 + MODEL_PRESSURE_LEVELS.index(800), observations.channels)
 

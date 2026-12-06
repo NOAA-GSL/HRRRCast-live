@@ -262,6 +262,25 @@ def _specific_humidity(dewpoint_kelvin: np.ndarray, pressure_hpa: np.ndarray) ->
     return 0.622 * vapor_pressure / np.maximum(pressure_hpa - 0.378 * vapor_pressure, 1.0)
 
 
+def _dewpoint_kelvin(
+    temperature_kelvin: np.ndarray,
+    moisture_values: np.ndarray,
+    moisture_long_name: object,
+) -> np.ndarray:
+    """Decode MADIS ``tdMan`` as dewpoint or dewpoint depression."""
+    temperature = np.asarray(temperature_kelvin, dtype=np.float64)
+    moisture = np.asarray(moisture_values, dtype=np.float64)
+    long_name = str(moisture_long_name or "").strip().lower()
+    if "depression" in long_name:
+        return temperature - moisture
+    if "dew point" in long_name or "dewpoint" in long_name:
+        return moisture
+    raise ValueError(
+        "Cannot determine whether MADIS tdMan contains dewpoint temperature or "
+        f"dewpoint depression from long_name={moisture_long_name!r}."
+    )
+
+
 def _pressure_hpa(values: np.ndarray, units: object) -> np.ndarray:
     """Convert MADIS pressure values to the hPa convention used by model levels."""
     pressure = np.asarray(values, dtype=np.float64)
@@ -335,6 +354,9 @@ def _read_soundings(
                 names = np.asarray(["".join(row).strip() for row in names])
             times = np.asarray(dataset["synTime"].values, dtype=np.float64)
             pressure_units = dataset["prMan"].attrs.get("units", "")
+            moisture_long_name = (
+                dataset["tdMan"].attrs.get("long_name", "") if "tdMan" in dataset else ""
+            )
             for record_index in range(times.size):
                 if not np.isfinite(times[record_index]):
                     continue
@@ -359,6 +381,19 @@ def _read_soundings(
                     if name in dataset:
                         record[name] = np.asarray(dataset[name].values[record_index])
                         record[f"{name}Valid"] = _qc_valid(dataset, f"{name}DD")[record_index]
+                if "tdMan" in record:
+                    if "tpMan" not in record:
+                        raise ValueError(
+                            f"MADIS radiosonde file {path} contains tdMan without tpMan."
+                        )
+                    record["tdMan"] = _dewpoint_kelvin(
+                        np.asarray(record["tpMan"]),
+                        np.asarray(record["tdMan"]),
+                        moisture_long_name,
+                    )
+                    record["tdManValid"] = np.asarray(record["tdManValid"]) & np.asarray(
+                        record["tpManValid"]
+                    )
                 previous = selected.get(station_id)
                 if previous is None or observation_time > previous["time"]:
                     selected[station_id] = record
@@ -483,6 +518,7 @@ def prepare_madis_radiosonde_observations(
             "station_ids": {str(key): value for key, value in station_ids.items()},
             "observation_times": {str(key): value for key, value in observation_times.items()},
             "qc_rejected_descriptors": sorted(_REJECTED_QC),
+            "moisture_conversion": "tdMan dewpoint depression subtracted from tpMan",
             "vertical_interpolation": "linear_in_log_pressure",
             "maximum_interpolation_gap_hpa": max_gap_hpa,
             "normalization_file": str(normalization_path),
