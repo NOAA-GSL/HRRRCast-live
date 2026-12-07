@@ -414,7 +414,6 @@ def _read_reports(
                 "longitude",
                 "altitude",
                 "timeObs",
-                "timeReceived",
                 "temperature",
                 "dewpoint",
                 "windDir",
@@ -423,6 +422,10 @@ def _read_reports(
             missing = required - set(dataset.variables)
             if missing:
                 raise ValueError(f"MADIS ACARS file {path} is missing {sorted(missing)}.")
+            if require_received and not ({"timeReceived", "fileTimeFSL"} & set(dataset.variables)):
+                raise ValueError(
+                    f"MADIS ACARS file {path} has neither timeReceived nor fileTimeFSL."
+                )
             if "recNum" not in dataset.sizes:
                 raise ValueError(f"MADIS ACARS file {path} has no recNum dimension.")
             size = int(dataset.sizes["recNum"])
@@ -432,6 +435,10 @@ def _read_reports(
             altitude = _numbers(dataset, "altitude", size)
             observed_epoch = _numbers(dataset, "timeObs", size)
             received_epoch = _numbers(dataset, "timeReceived", size)
+            file_received_epoch = _numbers(dataset, "fileTimeFSL", size)
+            received_epoch = np.where(
+                np.isfinite(received_epoch), received_epoch, file_received_epoch
+            )
             temperature = _numbers(dataset, "temperature", size)
             dewpoint = _numbers(dataset, "dewpoint", size)
             wind_dir = _numbers(dataset, "windDir", size)
@@ -684,6 +691,7 @@ def prepare_madis_acars_observations(
             "maximum_log_pressure_distance": maximum_log_pressure_distance,
             "maximum_pressure_difference_hpa": maximum_pressure_difference_hpa,
             "require_received_time": bool(config.options.get("require_received_time", True)),
+            "received_time_selection": "timeReceived_fallback_to_fileTimeFSL",
             "time_selection": "newest_received_record_per_time_location_pressure",
             "provenance_privacy": "tail_number_and_flight_identifiers_are_not_exposed",
             "normalization_file": str(normalization_path),

@@ -83,11 +83,20 @@ def _epoch(minute: int) -> float:
     return datetime(2024, 5, 6, 23, minute, tzinfo=UTC).timestamp()
 
 
-def _write_acars(path: Path) -> None:
+def _write_acars(path: Path, *, missing_time_received: bool = False) -> None:
     # rec0 is fully valid and should map near 900 hPa.
     # rec1 is after the causal received-time cutoff and must be excluded.
     # rec2 fails DD QC descriptors and must be excluded.
     # rec3 is valid but too far from any configured level under strict tolerance.
+    received_times = np.asarray(
+        [
+            _epoch(45),
+            datetime(2024, 5, 6, 23, 55, tzinfo=UTC).timestamp(),
+            _epoch(31),
+            _epoch(26),
+        ],
+        np.float64,
+    )
     dataset = xr.Dataset(
         {
             "latitude": ("recNum", np.asarray([35.0, 35.2, 35.5, 36.0], np.float32)),
@@ -96,16 +105,11 @@ def _write_acars(path: Path) -> None:
             "timeObs": ("recNum", np.asarray([_epoch(40), _epoch(35), _epoch(30), _epoch(25)], np.float64)),
             "timeReceived": (
                 "recNum",
-                np.asarray(
-                    [
-                        _epoch(45),
-                        datetime(2024, 5, 6, 23, 55, tzinfo=UTC).timestamp(),
-                        _epoch(31),
-                        _epoch(26),
-                    ],
-                    np.float64,
-                ),
+                np.full(4, np.nan, dtype=np.float64)
+                if missing_time_received
+                else received_times,
             ),
+            "fileTimeFSL": ("recNum", received_times),
             "temperature": ("recNum", np.asarray([290.0, 291.0, 289.0, 280.0], np.float32)),
             "dewpoint": ("recNum", np.asarray([280.0, 281.0, 279.0, 265.0], np.float32)),
             "windDir": ("recNum", np.asarray([270.0, 180.0, 90.0, 45.0], np.float32)),
@@ -194,7 +198,7 @@ class MadisAcarsTest(unittest.TestCase):
             raw_path = directory / "acars.nc"
             normalization_path = directory / "normalization.nc"
             output_path = directory / "prepared.npz"
-            _write_acars(raw_path)
+            _write_acars(raw_path, missing_time_received=True)
             _write_normalization(normalization_path)
             asset = MadisAcarsAsset(
                 (raw_path,),
@@ -266,6 +270,10 @@ class MadisAcarsTest(unittest.TestCase):
 
             self.assertNotIn("tailNumber", result.metadata.attributes)
             self.assertNotIn("flight", result.metadata.attributes)
+            self.assertEqual(
+                result.metadata.attributes["received_time_selection"],
+                "timeReceived_fallback_to_fileTimeFSL",
+            )
 
     def test_pressure_altitude_conversion_matches_standard_atmosphere_reference_points(self) -> None:
         self.assertAlmostEqual(_pressure_from_pressure_altitude_meters(0.0), 101325.0, places=1)

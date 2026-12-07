@@ -8,12 +8,12 @@ This directory defines the configuration and on-disk contracts used to bring obs
 - **NOAA MADIS radiosonde point observations** through public hourly archive retrieval, MADIS QC filtering, pressure-level interpolation, normalization, serialization, and forecast loading.
 - **NOAA MADIS mesonet point observations** with restriction-aware filtering and receipt-time causality when available.
 - **NOAA NDBC maritime point observations** from public active-station and real-time standard-meteorological feeds.
-- **MADIS archived ACARS point observations** as an access-dependent, disabled-by-default source.
+- **MADIS archived ACARS point observations** as an access-dependent source enabled by default.
 - **NEXRAD Level III VAD/VWP winds** through public native-product retrieval, Product 48 decoding, fit-residual QC, explicit height mapping, normalization, and serialization.
 - **MADIS integrated profiler winds** through public hourly archive retrieval, MADIS QC, explicit AGL-to-MSL height mapping, normalization, and serialization.
 - **ASCAT ocean-surface winds** through NASA Earthdata CMR discovery, authenticated PO.DAAC NetCDF retrieval, quality filtering, and 10 m U/V preparation.
 - **MADIS maritime observations** from public fixed, drifting, and ship reports with receipt-time causality and surface-channel preparation.
-- **GOES-R ABI Derived Motion Winds point observations** from the public full-disk `ABI-L2-DMWF` archive, disabled by default pending error calibration.
+- **GOES-R ABI Derived Motion Winds point observations** from the public full-disk `ABI-L2-DMWF` archive, enabled by default with error-calibration caveats.
 - **Canonical point and dense observation contracts** for source preparation and forecast adapters. GOES ABI and MRMS use the dense contract; all other listed sources use the point contract.
 
 ## Pipeline at a glance
@@ -51,7 +51,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | File | Responsibility |
 | --- | --- |
 | `config.py` | Validated dataclasses for assimilation windows, individual sources, and the complete pipeline configuration. |
-| `default_config.json` | Default source catalog. Dense GOES/MRMS and point METAR, MADIS radiosonde, MADIS mesonet, and NDBC are enabled. |
+| `default_config.json` | Default source catalog. GOES ABI, MRMS reflectivity, MRMS QPE, METAR, MADIS radiosonde, MADIS mesonet, MADIS ACARS, MADIS maritime, MADIS profiler, NEXRAD VWP, and GOES winds are enabled; NDBC and ASCAT are disabled. |
 | `schema.py` | Canonical metadata, point, and dense observation objects plus versioned compressed-NPZ serialization. |
 | `grids.py` | Shared HRRR grid loading, point latitude/longitude to fractional `(y, x)` conversion, longitude normalization, and xESMF dense-regridding helpers. |
 | `sources/goes.py` | GOES scan discovery/download, geolocation, HRRR regridding, normalization, and dense NPZ creation. |
@@ -199,7 +199,7 @@ Values and variances must be finite at valid pixels, and valid-pixel variances m
 
 Channel indices must be non-negative integers. Every channel must have matching locations, values, and positive variances, and all channels must share a batch size.
 
-METAR, MADIS radiosonde, MADIS mesonet, and NDBC are canonical point sources enabled by default. The forecast generically loads `<source_id>_obs.npz` for every enabled point source, validates its source ID, analysis time, normalization flag, channels, and batch size, then merges locations, values, and stored per-observation variances before constructing the selected observation operator (`index`, `interp`, or `neighborhood`) and corresponding adjoint.
+METAR, MADIS radiosonde, MADIS mesonet, MADIS ACARS, MADIS maritime, MADIS profiler, NEXRAD VWP, and GOES winds are canonical point sources enabled by default. NDBC and ASCAT are present in the default catalog but disabled. The forecast generically loads `<source_id>_obs.npz` for every enabled point source, validates its source ID, analysis time, normalization flag, channels, and batch size, then merges locations, values, and stored per-observation variances before constructing the selected observation operator (`index`, `interp`, or `neighborhood`) and corresponding adjoint.
 
 ## NOAA AWC METAR processing
 
@@ -256,7 +256,7 @@ The default uncertainty values are conservative starting points, not reused PREP
 
 ## NEXRAD VAD Wind Profile processing
 
-The disabled-by-default `nexrad_vwp` source discovers native Level III Product
+The default-enabled `nexrad_vwp` source discovers native Level III Product
 48 (`NVW`) objects in the anonymous `unidata-nexrad-level3` S3 bucket. It
 selects the nearest causally published object for each configured radar,
 supports partial radar availability, downloads atomically, and records object
@@ -283,7 +283,7 @@ enabling this source operationally.
 
 ## MADIS profiler wind processing
 
-The disabled-by-default `madis_profiler` source reads the verified public MADIS
+The default-enabled `madis_profiler` source reads the verified public MADIS
 archive path `LDAD/profiler/netCDF/YYYYMMDD_HH00.gz`. Hourly files contain
 integrated boundary-layer, UHF/VHF, and sodar profiles. Preparation selects the
 newest profile per station, rejects MADIS summary descriptors `X`, `Q`, `B`,
@@ -323,7 +323,7 @@ enabling this source operationally.
 
 ## MADIS maritime processing
 
-The disabled-by-default `madis_maritime` source reads the public hourly archive
+The default-enabled `madis_maritime` source reads the public hourly archive
 path `point/maritime/netcdf/YYYYMMDD_HH00.gz`. It includes fixed and moored
 platforms as well as moving, drifting, and ship reports, supplementing direct
 NDBC coverage. Temperature, dewpoint, mean-sea-level pressure, and wind are
@@ -332,13 +332,14 @@ converted to U/V.
 
 Reports must be observed inside the assimilation window and have
 `timeReceived` no later than the analysis time. MADIS descriptor values `X`,
-`Q`, `B`, and `k` are rejected. The source remains disabled because portions of
-the feed overlap NDBC and should be enabled only with operational cross-source
-duplicate handling and calibrated maritime errors.
+`Q`, `B`, and `k` are rejected. The source is enabled by default, while NDBC is
+disabled because portions of the feeds overlap. Enabling both should be done
+only with operational cross-source duplicate handling and calibrated maritime
+errors.
 
 ## GOES-R Derived Motion Winds processing
 
-The disabled-by-default `goes_winds` source reads NOAA's precomputed GOES-R ABI
+The default-enabled `goes_winds` source reads NOAA's precomputed GOES-R ABI
 Derived Motion Winds rather than estimating optical flow locally. It searches
 the anonymous public `noaa-goes<satellite>` S3 bucket under
 `ABI-L2-DMWF/YYYY/DDD/HH/`, groups the one-file-per-band products by scan-start
@@ -359,10 +360,10 @@ per-level `UGRD`/`VGRD` training statistics before writing a canonical point
 archive. Metadata retains source object keys, bands, scan/vector times,
 retrieved pressures, satellite, and QC policy.
 
-This source is disabled by default because vectors from multiple spectral
-bands can have correlated or colocated errors. Calibrate U/V uncertainty and
+This source is enabled by default, but vectors from multiple spectral bands can
+have correlated or colocated errors. Calibrate U/V uncertainty and
 spatial/duplicate-density thinning against innovations before operational use.
-It can be exercised explicitly with `--source goes_winds`.
+It can also be exercised explicitly with `--source goes_winds`.
 
 ## GOES processing in detail
 
