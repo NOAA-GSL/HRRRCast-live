@@ -56,6 +56,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | `grids.py` | Shared HRRR grid loading, point latitude/longitude to fractional `(y, x)` conversion, longitude normalization, and xESMF dense-regridding helpers. |
 | `sources/goes.py` | GOES scan discovery/download, geolocation, HRRR regridding, normalization, and dense NPZ creation. |
 | `sources/mrms.py` | MRMS reflectivity/RQI discovery and download, sentinel handling, HRRR regridding, quality-aware variance, and dense NPZ creation. |
+| `sources/mrms_qpe.py` | MRMS one-hour radar-only or MultiSensor QPE retrieval, accumulation-quality handling, APCP transformation, and dense NPZ creation. |
 | `sources/metar.py` | NOAA AWC JSON retrieval, receipt-time-aware selection, unit conversion, fractional-HRRR coordinate assignment, normalization, and point NPZ creation. |
 | `sources/madis_raob.py` | NOAA MADIS hourly radiosonde retrieval, gzip/NetCDF validation, QC, pressure interpolation, normalization, and point NPZ creation. |
 | `sources/madis_mesonet.py` | MADIS integrated-mesonet retrieval, restrictions, receipt-time/QC filtering, and surface point preparation. |
@@ -106,7 +107,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | Field | Meaning |
 | --- | --- |
 | `source_id` | Unique logical name. It is also used in prepared filenames such as `<source_id>_obs.npz`. |
-| `source_type` | Selects the source implementation. The CLIs implement `goes_abi`, `goes_winds`, `mrms`, `awc_metar`, `madis_raob`, `madis_mesonet`, `madis_acars`, `madis_profiler`, `madis_maritime`, `ascat`, `ndbc`, and `nexrad_vwp`. The aliases `ndbc_buoy` and `nexrad_vad` are also accepted by the dispatchers. |
+| `source_type` | Selects the source implementation. The CLIs implement `goes_abi`, `goes_winds`, `mrms`, `mrms_qpe`, `awc_metar`, `madis_raob`, `madis_mesonet`, `madis_acars`, `madis_profiler`, `madis_maritime`, `ascat`, `ndbc`, and `nexrad_vwp`. The aliases `ndbc_buoy` and `nexrad_vad` are also accepted by the dispatchers. |
 | `representation` | Either `dense` for a gridded field or `point` for sparse observations. |
 | `enabled` | Whether the source is processed by default and considered by the forecast. Use one or more `--source` arguments to override the default CLI selection. |
 | `required` | If true, missing prepared data causes DA to fail. If false, the source is skipped with a warning. |
@@ -145,6 +146,18 @@ The default MRMS entry uses:
 - Deterministic clear-air thinning. Echo cells are retained; highly correlated no-echo cells are retained every `clear_air_stride` cells.
 
 RQI is optional by default for operational robustness. If it is absent, metadata identifies the fallback and `default_quality` is used. Set `quality_required` to true to fail instead.
+
+### MRMS QPE options
+
+The separate `mrms_qpe` dense source is enabled by default and uses:
+
+- `RadarOnly_QPE_01H_00.00` as the one-hour accumulated precipitation product.
+- `RadarAccumulationQualityIndex_01H_00.00` when a matching quality grid is available.
+- A 15-minute causal lookback, bilinear regridding, and the same publication-time cutoff policy as reflectivity.
+- Nonnegative precipitation in millimetres; negative MRMS sentinel values are invalid, while zero is a valid dry observation.
+- The model's `log1p` APCP transform before normalization with the training `APCP` statistics.
+
+To test gauge-corrected QPE, set `product` to `MultiSensor_QPE_01H_Pass1_00.00` or `MultiSensor_QPE_01H_Pass2_00.00`. Pass 1 has lower latency; Pass 2 waits longer for additional gauges. Set `quality_product` to `null` unless a quality field appropriate to that selected product has been validated; preparation then uses `default_quality`. These products already include gauge information and should not be combined with a separate gauge-precipitation assimilation term without evaluating correlated errors.
 
 ## Canonical prepared-observation contracts
 
@@ -430,6 +443,12 @@ MRMS constrains the model's existing `REFC` surface channel; it is not appended 
 
 MRMS diffusion-variance inflation and guidance strength are currently hardcoded in the forecast guidance parameters. Because neighboring radar pixels have correlated errors, the scale is deliberately conservative; clear-air thinning and quality-aware variance remain active during preparation.
 
+## MRMS one-hour QPE processing
+
+`download_nearest_mrms_qpe()` independently discovers the configured QPE product in the public `noaa-mrms-pds` bucket and optionally pairs it with the configured accumulation-quality product. The GRIB timestamp is treated as the end of the accumulation interval; metadata records both the one-hour start and end.
+
+`prepare_mrms_qpe_observations()` masks negative sentinels while retaining zero precipitation, regrids physical millimetres and quality to the HRRR grid, applies the quality threshold, transforms precipitation with `log1p`, and normalizes it with `APCP` statistics. The resulting `mrms_qpe_obs.npz` targets only the model's existing `APCP` surface channel. It does not append another model channel or create station observations.
+
 ## Running the observation pipeline
 
 Run commands from the repository root after activating the environment.
@@ -479,6 +498,8 @@ python src/make_obs.py path/to/normalize-stats.nc 2024-05-06T23 \
 ```
 
 The prepared file is `<output_dir>/<YYYYMMDD>/<HH>/mrms_obs.npz`. When `--raw_file` names reflectivity, preparation looks in the same directory for matching RQI.
+
+For QPE, replace `--source mrms` with `--source mrms_qpe` and use a distinct weights file such as `mrms_qpe_to_hrrr_weights.nc`. The prepared file is `<output_dir>/<YYYYMMDD>/<HH>/mrms_qpe_obs.npz`.
 
 ### Download and prepare point METAR
 

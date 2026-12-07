@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import gzip
 
 import numpy as np
@@ -27,7 +28,9 @@ from observations.sources import (
     MadisRadiosondeAsset,
     MetarAsset,
     MetarAvailabilityError,
+    MrmsQpeAsset,
     classify_reflectivity,
+    classify_qpe,
     download_metar_reports,
     download_madis_radiosondes,
     find_nearest_product,
@@ -37,6 +40,7 @@ from observations.sources import (
     operational_satellite,
     prepare_metar_observations,
     prepare_madis_radiosonde_observations,
+    prepare_mrms_qpe_observations,
     scan_start_from_path,
     select_metar_reports,
     wind_components,
@@ -121,6 +125,7 @@ class ObservationConfigTest(unittest.TestCase):
         config = ObservationPipelineConfig.load_json(DEFAULT_OBSERVATION_CONFIG)
         goes = config.get_source("goes_abi")
         mrms = config.get_source("mrms")
+        mrms_qpe = config.get_source("mrms_qpe")
         metar = config.get_source("metar")
         acars = config.get_source("madis_acars")
 
@@ -134,15 +139,26 @@ class ObservationConfigTest(unittest.TestCase):
         self.assertEqual(
             mrms.options["product"], "MergedReflectivityQCComposite_00.50"
         )
+        self.assertTrue(mrms_qpe.enabled)
+        self.assertEqual(mrms_qpe.source_type, "mrms_qpe")
+        self.assertEqual(mrms_qpe.representation.value, "dense")
+        self.assertEqual(
+            mrms_qpe.options["product"], "RadarOnly_QPE_01H_00.00"
+        )
         self.assertEqual(
             {source.source_id for source in config.enabled_sources},
             {
                 "goes_abi",
                 "mrms",
+                "mrms_qpe",
                 "metar",
                 "madis_radiosonde",
                 "madis_mesonet",
-                "ndbc",
+                "madis_acars",
+                "madis_maritime",
+                "madis_profiler",
+                "nexrad_vwp",
+                "goes_winds",
             },
         )
         self.assertTrue(metar.enabled)
@@ -150,7 +166,7 @@ class ObservationConfigTest(unittest.TestCase):
         self.assertEqual(metar.representation.value, "point")
         self.assertTrue(metar.options["historical_fallback_enabled"])
         self.assertIn("mesonet.agron.iastate.edu", metar.options["historical_endpoint"])
-        self.assertFalse(acars.enabled)
+        self.assertTrue(acars.enabled)
         self.assertEqual(acars.source_type, "madis_acars")
         self.assertEqual(acars.options["dataset_path"], "point/acars/netcdf")
 
@@ -307,6 +323,83 @@ class MrmsSourceTest(unittest.TestCase):
         self.assertIn("225600", path)
         self.assertEqual(observation_time, datetime(2024, 5, 6, 22, 56))
         self.assertEqual(publication_time, datetime(2024, 5, 6, 22, 57))
+
+
+class MrmsQpeSourceTest(unittest.TestCase):
+    def test_qpe_classification_preserves_valid_zero(self) -> None:
+        raw = np.asarray([[0.0, 2.5, -1.0, -999.0, np.nan]], dtype=np.float32)
+        values, valid = classify_qpe(raw)
+        np.testing.assert_array_equal(
+            valid, [[True, True, False, False, False]]
+        )
+        np.testing.assert_allclose(values[0, :2], [0.0, 2.5])
+        self.assertTrue(np.isnan(values[0, 2:]).all())
+
+    def test_qpe_classification_applies_sanity_maximum(self) -> None:
+        values, valid = classify_qpe(
+            np.asarray([[499.0, 501.0]], dtype=np.float32),
+            maximum_precipitation_mm=500.0,
+        )
+        np.testing.assert_array_equal(valid, [[True, False]])
+        self.assertEqual(values[0, 0], 499.0)
+        self.assertTrue(np.isnan(values[0, 1]))
+
+    def test_preparation_applies_apcp_log_transform_and_mask(self) -> None:
+        analysis_time = datetime(2024, 5, 6, 23, tzinfo=timezone.utc)
+        config = ObservationPipelineConfig.load_json(
+            DEFAULT_OBSERVATION_CONFIG
+        ).get_source("mrms_qpe")
+        latitudes = np.asarray([[35.0, 35.0], [36.0, 36.0]], dtype=np.float32)
+        longitudes = np.asarray(
+            [[-100.0, -99.0], [-100.0, -99.0]], dtype=np.float32
+        )
+        raw_qpe = np.asarray([[0.0, 1.0], [3.0, -1.0]], dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            raw_path = directory / (
+                "MRMS_RadarOnly_QPE_01H_00.00_20240506-230000.grib2.gz"
+            )
+            raw_path.touch()
+            grid_path = directory / "grid.npz"
+            np.savez(grid_path, lats=latitudes, lons=longitudes)
+            normalization_path = directory / "normalization.nc"
+            xr.Dataset(
+                {"APCP": (("statistic",), np.asarray([0.0, 1.0]))}
+            ).to_netcdf(normalization_path)
+            output_path = directory / "mrms_qpe_obs.npz"
+            asset = MrmsQpeAsset(
+                path=raw_path,
+                object_key=raw_path.name,
+                observation_time=datetime(2024, 5, 6, 23),
+            )
+
+            with patch(
+                "observations.sources.mrms_qpe._read_grib",
+                return_value=(raw_qpe, latitudes, longitudes),
+            ), patch(
+                "observations.sources.mrms_qpe.make_xesmf_regridder",
+                return_value=lambda data: data,
+            ):
+                observations = prepare_mrms_qpe_observations(
+                    asset=asset,
+                    analysis_time=analysis_time,
+                    hrrr_grid_path=grid_path,
+                    normalization_path=normalization_path,
+                    output_path=output_path,
+                    config=config,
+                )
+
+        np.testing.assert_array_equal(
+            observations.valid_mask[0, ..., 0],
+            [[True, True], [True, False]],
+        )
+        np.testing.assert_allclose(
+            observations.values[0, ..., 0][observations.valid_mask[0, ..., 0]],
+            np.log1p([0.0, 1.0, 3.0]),
+        )
+        self.assertEqual(observations.metadata.attributes["variable"], "APCP")
+        self.assertEqual(observations.metadata.attributes["transform"], "log1p")
 
 
 class MadisRadiosondeSourceTest(unittest.TestCase):

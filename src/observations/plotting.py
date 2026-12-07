@@ -18,6 +18,8 @@ import matplotlib.colors as mcolors
 import numpy as np
 import xarray as xr
 
+from transform import inverse_log_transform_array, inverse_neg_log_transform_array
+
 from .schema import DenseObservationSet, ObservationKind, PointObservationSet, as_utc
 
 
@@ -115,53 +117,61 @@ class _NormalizationCache:
         level: int | float | None,
     ) -> np.ndarray:
         values = np.asarray(values, dtype=np.float32)
-        if not metadata.normalized:
-            return values
-        configured_path = metadata.attributes.get("normalization_file")
-        recorded_path = Path(configured_path) if configured_path else None
-        if self.override_path is not None:
-            path = self.override_path
-        elif recorded_path is not None and recorded_path.is_file():
-            path = recorded_path
-        else:
-            path = DEFAULT_NORMALIZATION_FILE
-            if recorded_path is not None:
-                LOGGER.warning(
-                    "Recorded normalization file %s is unavailable; using %s.",
-                    recorded_path,
-                    path,
-                )
-        key = (path, variable, int(level) if level is not None else None)
-        if key not in self._stats:
-            if not path.is_file():
-                raise FileNotFoundError(f"Observation normalization file not found: {path}")
-            with xr.open_dataset(path) as dataset:
-                if variable not in dataset:
-                    raise KeyError(
-                        f"Normalization file {path} has no variable {variable!r}."
-                    )
-                statistics = np.asarray(dataset[variable].values)
-            if statistics.ndim == 0 or statistics.shape[0] < 2:
-                raise ValueError(f"Malformed normalization statistics for {variable!r}.")
-            if level is not None:
-                try:
-                    level_index = LEVELS.index(int(level))
-                except ValueError as exc:
-                    raise ValueError(f"Unsupported model pressure level {level}.") from exc
-                if statistics.ndim < 2 or level_index >= statistics.shape[1]:
-                    raise ValueError(
-                        f"Normalization statistics for {variable!r} do not include {level} hPa."
-                    )
-                mean = float(statistics[0, level_index])
-                std = float(statistics[1, level_index])
+        if metadata.normalized:
+            configured_path = metadata.attributes.get("normalization_file")
+            recorded_path = Path(configured_path) if configured_path else None
+            if self.override_path is not None:
+                path = self.override_path
+            elif recorded_path is not None and recorded_path.is_file():
+                path = recorded_path
             else:
-                mean = float(np.nanmean(statistics[0]))
-                std = float(np.nanmean(statistics[1]))
-            if not np.isfinite(mean) or not np.isfinite(std) or std <= 0.0:
-                raise ValueError(f"Invalid normalization statistics for {variable!r}.")
-            self._stats[key] = (mean, std)
-        mean, std = self._stats[key]
-        return values * np.float32(std) + np.float32(mean)
+                path = DEFAULT_NORMALIZATION_FILE
+                if recorded_path is not None:
+                    LOGGER.warning(
+                        "Recorded normalization file %s is unavailable; using %s.",
+                        recorded_path,
+                        path,
+                    )
+            key = (path, variable, int(level) if level is not None else None)
+            if key not in self._stats:
+                if not path.is_file():
+                    raise FileNotFoundError(f"Observation normalization file not found: {path}")
+                with xr.open_dataset(path) as dataset:
+                    if variable not in dataset:
+                        raise KeyError(
+                            f"Normalization file {path} has no variable {variable!r}."
+                        )
+                    statistics = np.asarray(dataset[variable].values)
+                if statistics.ndim == 0 or statistics.shape[0] < 2:
+                    raise ValueError(f"Malformed normalization statistics for {variable!r}.")
+                if level is not None:
+                    try:
+                        level_index = LEVELS.index(int(level))
+                    except ValueError as exc:
+                        raise ValueError(f"Unsupported model pressure level {level}.") from exc
+                    if statistics.ndim < 2 or level_index >= statistics.shape[1]:
+                        raise ValueError(
+                            f"Normalization statistics for {variable!r} do not include {level} hPa."
+                        )
+                    mean = float(statistics[0, level_index])
+                    std = float(statistics[1, level_index])
+                else:
+                    mean = float(np.nanmean(statistics[0]))
+                    std = float(np.nanmean(statistics[1]))
+                if not np.isfinite(mean) or not np.isfinite(std) or std <= 0.0:
+                    raise ValueError(f"Invalid normalization statistics for {variable!r}.")
+                self._stats[key] = (mean, std)
+            mean, std = self._stats[key]
+            values = values * np.float32(std) + np.float32(mean)
+
+        transform = metadata.attributes.get("transform")
+        if transform in (None, "none"):
+            return values
+        if transform == "log1p":
+            return np.asarray(inverse_log_transform_array(values), dtype=np.float32)
+        if transform in {"signed_log1p", "neg_log1p"}:
+            return np.asarray(inverse_neg_log_transform_array(values), dtype=np.float32)
+        raise ValueError(f"Unsupported observation transform {transform!r}.")
 
 
 @dataclass(frozen=True)

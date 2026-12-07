@@ -29,6 +29,7 @@ from observations.sources import (
     find_local_vwp,
     find_local_metar,
     find_local_mrms,
+    find_local_mrms_qpe,
     find_local_scan,
     metar_asset_from_path,
     goes_winds_asset_from_path,
@@ -40,6 +41,7 @@ from observations.sources import (
     ndbc_asset_from_path,
     vwp_asset_from_path,
     mrms_time_from_path,
+    mrms_qpe_asset_from_path,
     prepare_goes_observations,
     prepare_goes_winds_observations,
     prepare_metar_observations,
@@ -52,6 +54,7 @@ from observations.sources import (
     prepare_ndbc_observations,
     prepare_nexrad_vwp_observations,
     prepare_mrms_observations,
+    prepare_mrms_qpe_observations,
     satellite_from_path,
     scan_start_from_path,
 )
@@ -142,6 +145,23 @@ def _prepare_source(
             )
         prepare_mrms_observations(
             asset=mrms_asset,
+            analysis_time=analysis_time,
+            hrrr_grid_path=hrrr_grid_file,
+            normalization_path=normalization_file,
+            output_path=output_path,
+            config=source_config,
+            weights_path=weights_file,
+        )
+        return
+
+    if source_config.source_type == "mrms_qpe":
+        asset = (
+            find_local_mrms_qpe(input_directory, analysis_time, source_config)
+            if raw_file is None
+            else mrms_qpe_asset_from_path(raw_file, source_config)
+        )
+        prepare_mrms_qpe_observations(
+            asset=asset,
             analysis_time=analysis_time,
             hrrr_grid_path=hrrr_grid_file,
             normalization_path=normalization_file,

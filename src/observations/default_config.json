@@ -58,6 +58,37 @@
       }
     },
     {
+      "source_id": "mrms_qpe",
+      "source_type": "mrms_qpe",
+      "representation": "dense",
+      "enabled": true,
+      "required": false,
+      "default_variance": 0.1,
+      "assimilation_window": {
+        "before_minutes": 15,
+        "after_minutes": 0
+      },
+      "options": {
+        "product": "RadarOnly_QPE_01H_00.00",
+        "quality_product": "RadarAccumulationQualityIndex_01H_00.00",
+        "quality_required": false,
+        "quality_time_tolerance_seconds": 120,
+        "normalization_variable": "APCP",
+        "accumulation_hours": 1,
+        "selection": "nearest_before_analysis",
+        "availability_cutoff_minutes_before_analysis": 0,
+        "download_attempts": 3,
+        "download_retry_seconds": 5,
+        "regrid_method": "bilinear",
+        "minimum_coverage_fraction": 0.5,
+        "minimum_quality": 0.2,
+        "default_quality": 1.0,
+        "quality_variance_floor": 0.1,
+        "maximum_precipitation_mm": 500.0,
+        "grid_id": "hrrr-conus"
+      }
+    },
+    {
       "source_id": "metar",
       "source_type": "awc_metar",
       "representation": "point",

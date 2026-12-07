@@ -35,6 +35,7 @@ from observations.sources import (
     download_ndbc_observations,
     download_nexrad_vwp,
     download_nearest_mrms,
+    download_nearest_mrms_qpe,
     download_nearest_scan,
 )
 import utils
@@ -60,6 +61,12 @@ def _download_source(analysis_time, output_directory, source_config):
         )
     if source_config.source_type == "mrms":
         return download_nearest_mrms(
+            analysis_time,
+            output_directory,
+            source_config,
+        )
+    if source_config.source_type == "mrms_qpe":
+        return download_nearest_mrms_qpe(
             analysis_time,
             output_directory,
             source_config,

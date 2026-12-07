@@ -30,6 +30,14 @@ from .mrms import (
     mrms_time_from_path,
     prepare_mrms_observations,
 )
+from .mrms_qpe import (
+    MrmsQpeAsset,
+    classify_qpe,
+    download_nearest_mrms_qpe,
+    find_local_mrms_qpe,
+    mrms_qpe_asset_from_path,
+    prepare_mrms_qpe_observations,
+)
 from .metar import (
     MetarAsset,
     MetarAvailabilityError,
@@ -152,6 +160,12 @@ __all__ = [
     "find_nearest_product",
     "mrms_time_from_path",
     "prepare_mrms_observations",
+    "MrmsQpeAsset",
+    "classify_qpe",
+    "download_nearest_mrms_qpe",
+    "find_local_mrms_qpe",
+    "mrms_qpe_asset_from_path",
+    "prepare_mrms_qpe_observations",
     "MetarAsset",
     "MetarAvailabilityError",
     "MetarRequestError",

@@ -33,10 +33,15 @@ class ObservationPipelineCliTest(unittest.TestCase):
             {
                 "goes_abi",
                 "mrms",
+                "mrms_qpe",
                 "metar",
                 "madis_radiosonde",
                 "madis_mesonet",
-                "ndbc",
+                "madis_acars",
+                "madis_maritime",
+                "madis_profiler",
+                "nexrad_vwp",
+                "goes_winds",
             },
         )
         self.assertEqual(
@@ -44,10 +49,15 @@ class ObservationPipelineCliTest(unittest.TestCase):
             [
                 "goes_abi",
                 "mrms",
+                "mrms_qpe",
                 "metar",
                 "madis_radiosonde",
                 "madis_mesonet",
-                "ndbc",
+                "madis_acars",
+                "madis_maritime",
+                "madis_profiler",
+                "nexrad_vwp",
+                "goes_winds",
             ],
         )
 
@@ -61,8 +71,20 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 path=Path(output_directory) / f"{source_config.source_id}.raw"
             )
 
+        default_config = ObservationPipelineConfig.load_json(
+            DEFAULT_OBSERVATION_CONFIG
+        )
+        ndbc_config = ObservationPipelineConfig(
+            tuple(
+                replace(source, enabled=source.source_id == "ndbc")
+                for source in default_config.sources
+            )
+        )
         with tempfile.TemporaryDirectory() as directory:
-            with patch("get_obs._download_source", side_effect=fake_download), self.assertLogs(
+            with patch(
+                "get_obs.ObservationPipelineConfig.load_json",
+                return_value=ndbc_config,
+            ), patch("get_obs._download_source", side_effect=fake_download), self.assertLogs(
                 "get_obs", level="WARNING"
             ) as captured:
                 assets = download_observations(
@@ -94,10 +116,15 @@ class ObservationPipelineCliTest(unittest.TestCase):
             {
                 "goes_abi",
                 "mrms",
+                "mrms_qpe",
                 "metar",
                 "madis_radiosonde",
                 "madis_mesonet",
-                "ndbc",
+                "madis_acars",
+                "madis_maritime",
+                "madis_profiler",
+                "nexrad_vwp",
+                "goes_winds",
             },
         )
         self.assertEqual(
@@ -105,10 +132,15 @@ class ObservationPipelineCliTest(unittest.TestCase):
             [
                 "goes_abi",
                 "mrms",
+                "mrms_qpe",
                 "metar",
                 "madis_radiosonde",
                 "madis_mesonet",
-                "ndbc",
+                "madis_acars",
+                "madis_maritime",
+                "madis_profiler",
+                "nexrad_vwp",
+                "goes_winds",
             ],
         )
         self.assertEqual(
@@ -116,10 +148,15 @@ class ObservationPipelineCliTest(unittest.TestCase):
             [
                 "goes_abi_obs.npz",
                 "mrms_obs.npz",
+                "mrms_qpe_obs.npz",
                 "metar_obs.npz",
                 "madis_radiosonde_obs.npz",
                 "madis_mesonet_obs.npz",
-                "ndbc_obs.npz",
+                "madis_acars_obs.npz",
+                "madis_maritime_obs.npz",
+                "madis_profiler_obs.npz",
+                "nexrad_vwp_obs.npz",
+                "goes_winds_obs.npz",
             ],
         )
 
@@ -190,6 +227,33 @@ class ObservationPipelineCliTest(unittest.TestCase):
             )
         self.assertIs(actual, expected)
         mocked.assert_called_once()
+
+    def test_mrms_qpe_dispatch(self) -> None:
+        config = ObservationPipelineConfig.load_json(
+            DEFAULT_OBSERVATION_CONFIG
+        ).get_source("mrms_qpe")
+        expected = SimpleNamespace(path=Path("qpe.grib2.gz"))
+        with patch(
+            "get_obs.download_nearest_mrms_qpe", return_value=expected
+        ) as downloaded:
+            self.assertIs(
+                _download_source(SimpleNamespace(), Path("raw"), config), expected
+            )
+            downloaded.assert_called_once()
+        with patch(
+            "make_obs.mrms_qpe_asset_from_path", return_value=expected
+        ), patch("make_obs.prepare_mrms_qpe_observations") as prepared:
+            _prepare_source(
+                source_config=config,
+                analysis_time=SimpleNamespace(),
+                input_directory=Path("raw"),
+                output_path=Path("mrms_qpe_obs.npz"),
+                hrrr_grid_file=Path("grid.npz"),
+                normalization_file=Path("normalization.nc"),
+                raw_file=Path("explicit.grib2.gz"),
+                weights_file=None,
+            )
+        self.assertIs(prepared.call_args.kwargs["asset"], expected)
 
     def test_metar_preparation_dispatch(self) -> None:
         config = ObservationPipelineConfig.load_json(

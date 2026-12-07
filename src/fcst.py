@@ -1411,55 +1411,64 @@ class WeatherForecaster:
         )
         return x_goes, goes_mask, goes_variance
 
-    def _load_mrms_guidance(
+    def _load_dense_state_guidance(
         self,
         model_input: np.ndarray,
         base_dir: str,
         date_str: str,
         observation_config: ObservationPipelineConfig,
+        *,
+        source_id: str,
+        source_type: str,
+        variable: str,
     ) -> tuple[
         tf.Tensor | None,
         tf.Tensor,
         tf.Tensor | float,
         int | None,
     ]:
-        """Load dense MRMS guidance for the model's existing REFC channel."""
+        """Load one dense source that targets an existing surface-state channel."""
         mrms_mask = tf.zeros_like(model_input[..., :1], dtype=tf.bool)
         mrms_variance: tf.Tensor | float = 0.1
         try:
-            mrms_config = observation_config.get_source("mrms")
+            mrms_config = observation_config.get_source(source_id)
         except KeyError:
             return None, mrms_mask, mrms_variance, None
         mrms_variance = mrms_config.default_variance or mrms_variance
         if not mrms_config.enabled:
             return None, mrms_mask, mrms_variance, None
         if (
-            mrms_config.source_type != "mrms"
+            mrms_config.source_type != source_type
             or mrms_config.representation is not ObservationKind.DENSE
         ):
             raise ValueError(
-                "The mrms source must use source_type='mrms' and the dense "
-                "representation."
+                f"The {source_id} source must use source_type={source_type!r} "
+                "and the dense representation."
             )
 
-        mrms_path = os.path.join(base_dir, date_str, "mrms_obs.npz")
+        mrms_path = os.path.join(base_dir, date_str, f"{source_id}_obs.npz")
         if not os.path.exists(mrms_path):
             if mrms_config.required:
                 raise FileNotFoundError(
-                    f"Required prepared MRMS observations not found: {mrms_path}"
+                    f"Required prepared {source_id} observations not found: {mrms_path}"
                 )
             logger.warning(
-                "Prepared MRMS observations not found at %s; continuing "
-                "without MRMS guidance.",
+                "Prepared %s observations not found at %s; continuing "
+                "without dense guidance.",
+                source_id,
                 mrms_path,
             )
             return None, mrms_mask, mrms_variance, None
 
         observations = DenseObservationSet.load_npz(mrms_path)
         if not observations.metadata.normalized:
-            raise ValueError("Prepared MRMS values must be in normalized model space.")
-        if observations.metadata.attributes.get("variable") != "REFC":
-            raise ValueError("Prepared MRMS must contain the normalized REFC field.")
+            raise ValueError(
+                f"Prepared {source_id} values must be in normalized model space."
+            )
+        if observations.metadata.attributes.get("variable") != variable:
+            raise ValueError(
+                f"Prepared {source_id} must contain the normalized {variable} field."
+            )
         nlat, nlon = self.input_shape[1], self.input_shape[2]
         if observations.values.ndim != 4 or observations.values.shape[1:] != (
             nlat,
@@ -1467,7 +1476,7 @@ class WeatherForecaster:
             1,
         ):
             raise ValueError(
-                f"Prepared MRMS values have shape {observations.values.shape}; "
+                f"Prepared {source_id} values have shape {observations.values.shape}; "
                 f"expected (batch, {nlat}, {nlon}, 1)."
             )
 
@@ -1477,29 +1486,33 @@ class WeatherForecaster:
             values = np.broadcast_to(values, (model_batch, *values.shape[1:]))
         elif values.shape[0] != model_batch:
             raise ValueError(
-                f"Prepared MRMS batch size {values.shape[0]} does not match "
+                f"Prepared {source_id} batch size {values.shape[0]} does not match "
                 f"model batch size {model_batch}."
             )
         sfc_vars = list(self.metadata["sfc_vars"])
-        if "REFC" not in sfc_vars:
-            raise ValueError("The forecast model does not contain an REFC surface channel.")
+        if variable not in sfc_vars:
+            raise ValueError(
+                f"The forecast model does not contain an {variable} surface channel."
+            )
         level_count = len(self.metadata["levels"])
         variable_index = (
             len(self.metadata["pl_vars"]) * level_count
-            + sfc_vars.index("REFC")
+            + sfc_vars.index(variable)
         )
         valid_mask = np.broadcast_to(observations.valid_mask, values.shape)
         valid_mask = valid_mask & np.isfinite(values)
         valid_count = int(np.count_nonzero(valid_mask))
         if valid_count == 0:
-            logger.warning("Prepared MRMS archive contains no valid observations.")
+            logger.warning(
+                "Prepared %s archive contains no valid observations.", source_id
+            )
             return None, mrms_mask, mrms_variance, None
 
         broadcast_variances = np.broadcast_to(observations.variances, values.shape)
         valid_variances = broadcast_variances[valid_mask]
         if not np.all(np.isfinite(valid_variances)) or np.any(valid_variances <= 0.0):
             raise ValueError(
-                "Prepared MRMS variances must be finite and positive at valid cells."
+                f"Prepared {source_id} variances must be finite and positive at valid cells."
             )
         values = np.clip(
             values,
@@ -1507,8 +1520,10 @@ class WeatherForecaster:
             self.channel_maxs[variable_index],
         ).astype(np.float32)
         logger.info(
-            "Loaded %d valid dense MRMS REFC cells from %s (observation time %s).",
+            "Loaded %d valid dense %s %s cells from %s (observation time %s).",
             valid_count,
+            source_id,
+            variable,
             mrms_path,
             observations.metadata.observation_time,
         )
@@ -1517,6 +1532,42 @@ class WeatherForecaster:
             tf.convert_to_tensor(valid_mask, dtype=tf.bool),
             tf.convert_to_tensor(broadcast_variances, dtype=tf.float32),
             variable_index,
+        )
+
+    def _load_mrms_guidance(
+        self,
+        model_input: np.ndarray,
+        base_dir: str,
+        date_str: str,
+        observation_config: ObservationPipelineConfig,
+    ) -> tuple[tf.Tensor | None, tf.Tensor, tf.Tensor | float, int | None]:
+        """Load dense reflectivity guidance for the existing REFC channel."""
+        return self._load_dense_state_guidance(
+            model_input,
+            base_dir,
+            date_str,
+            observation_config,
+            source_id="mrms",
+            source_type="mrms",
+            variable="REFC",
+        )
+
+    def _load_mrms_qpe_guidance(
+        self,
+        model_input: np.ndarray,
+        base_dir: str,
+        date_str: str,
+        observation_config: ObservationPipelineConfig,
+    ) -> tuple[tf.Tensor | None, tf.Tensor, tf.Tensor | float, int | None]:
+        """Load dense one-hour QPE guidance for the existing APCP channel."""
+        return self._load_dense_state_guidance(
+            model_input,
+            base_dir,
+            date_str,
+            observation_config,
+            source_id="mrms_qpe",
+            source_type="mrms_qpe",
+            variable="APCP",
         )
 
     def run_data_assimilation(self, model: ForecastModel, model_input: np.ndarray, args):
@@ -1546,6 +1597,12 @@ class WeatherForecaster:
 
             # load dense MRMS observations
             x_mrms, mrms_mask, mrms_variance, mrms_channel_index = self._load_mrms_guidance(
+                model_input=model_input,
+                base_dir=args.base_dir,
+                date_str=date_str,
+                observation_config=observation_config,
+            )
+            x_mrms_qpe, mrms_qpe_mask, mrms_qpe_variance, mrms_qpe_channel_index = self._load_mrms_qpe_guidance(
                 model_input=model_input,
                 base_dir=args.base_dir,
                 date_str=date_str,
@@ -1807,6 +1864,8 @@ class WeatherForecaster:
 
             if mrms_channel_index is not None:
                 background_guidance_scale[mrms_channel_index] = minimum_background_scale
+            if mrms_qpe_channel_index is not None:
+                background_guidance_scale[mrms_qpe_channel_index] = minimum_background_scale
 
             background_guidance_scale = tf.convert_to_tensor(
                 background_guidance_scale, dtype=tf.float32
@@ -1865,6 +1924,17 @@ class WeatherForecaster:
                         gamma=0.02,
                         guidance_scale=0.1,
                         mask=mrms_mask,
+                    )
+                )
+            if x_mrms_qpe is not None:
+                dense_guidance.append(
+                    DenseGuidance(
+                        target=x_mrms_qpe,
+                        channel_indices=(mrms_qpe_channel_index,),
+                        variance=mrms_qpe_variance,
+                        gamma=0.02,
+                        guidance_scale=0.1,
+                        mask=mrms_qpe_mask,
                     )
                 )
 

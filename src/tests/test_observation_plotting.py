@@ -13,7 +13,11 @@ import numpy as np
 import xarray as xr
 
 import observations.plotting as observation_plotting
-from observations.plotting import ObservationOverlay, fractional_grid_to_lat_lon
+from observations.plotting import (
+    ObservationOverlay,
+    _NormalizationCache,
+    fractional_grid_to_lat_lon,
+)
 from observations.schema import DenseObservationSet, ObservationMetadata, PointObservationSet
 
 
@@ -140,6 +144,34 @@ class ObservationPlottingTest(unittest.TestCase):
             self.assertEqual(count, 1)
             np.testing.assert_allclose(axis.collections[0].get_array(), [285.0])
             plt.close(figure)
+
+    def test_normalized_qpe_is_inverse_transformed_to_millimetres(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_name:
+            directory = Path(directory_name)
+            normalization_path = directory / "normalization.nc"
+            xr.Dataset(
+                {"APCP": (("statistic",), np.asarray([0.5, 2.0], dtype=np.float32))}
+            ).to_netcdf(normalization_path)
+            metadata = ObservationMetadata(
+                source_id="mrms_qpe",
+                analysis_time=self.analysis_time,
+                observation_time=self.analysis_time,
+                grid_id="hrrr-conus",
+                normalized=True,
+                attributes={
+                    "normalization_file": str(normalization_path),
+                    "variable": "APCP",
+                    "transform": "log1p",
+                    "units": "mm",
+                },
+            )
+            physical = _NormalizationCache().physical_values(
+                np.asarray([(np.log1p(3.0) - 0.5) / 2.0], dtype=np.float32),
+                metadata,
+                "APCP",
+                None,
+            )
+        np.testing.assert_allclose(physical, [3.0], rtol=1e-6)
 
     def test_normalization_defaults_to_repository_model_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory_name:
