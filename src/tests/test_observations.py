@@ -597,13 +597,14 @@ class MetarSourceTest(unittest.TestCase):
     @staticmethod
     def config(**options) -> ObservationSourceConfig:
         merged_options = {
-            "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
+            "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"],
             "channel_indices": {
                 "MSLMA": 121,
                 "T2M": 123,
                 "UGRD10M": 124,
                 "VGRD10M": 125,
                 "D2M": 128,
+                "VIS": 133,
             },
             "error_stddevs": {
                 "T2M": 1.0,
@@ -611,6 +612,7 @@ class MetarSourceTest(unittest.TestCase):
                 "UGRD10M": 2.0,
                 "VGRD10M": 2.0,
                 "MSLMA": 150.0,
+                "VIS": 1609.344,
             },
             "require_receipt_time": True,
             "surface_level": 20.0,
@@ -770,9 +772,9 @@ class MetarSourceTest(unittest.TestCase):
     def test_download_uses_iem_archive_outside_awc_retention(self) -> None:
         analysis = datetime(2024, 5, 7, tzinfo=timezone.utc)
         body = (
-            "station,valid,lon,lat,tmpf,dwpf,drct,sknt,mslp\n"
-            "AAA,2024-05-06 23:55,-100.0000,40.0000,50.00,41.00,270.00,10.00,1012.3\n"
-            "OUT,2024-05-06 23:55,-10.0000,40.0000,70.00,50.00,180.00,5.00,1010.0\n"
+            "station,valid,lon,lat,tmpf,dwpf,drct,sknt,mslp,vsby\n"
+            "AAA,2024-05-06 23:55,-100.0000,40.0000,50.00,41.00,270.00,10.00,1012.3,7.00\n"
+            "OUT,2024-05-06 23:55,-10.0000,40.0000,70.00,50.00,180.00,5.00,1010.0,10.00\n"
         ).encode()
         calls = []
 
@@ -797,12 +799,14 @@ class MetarSourceTest(unittest.TestCase):
         self.assertIn("sts=2024-05-06T22%3A45%3A00Z", calls[0][0])
         self.assertIn("ets=2024-05-07T00%3A01%3A00Z", calls[0][0])
         self.assertIn("report_type=3&report_type=4", calls[0][0])
+        self.assertIn("data=vsby", calls[0][0])
         self.assertEqual(asset.provider, "Iowa Environmental Mesonet ASOS archive")
         self.assertEqual(cached["schema"], "iem-asos-metar-cache-v1")
         self.assertEqual([report["icaoId"] for report in cached["reports"]], ["AAA"])
         self.assertAlmostEqual(cached["reports"][0]["temp"], 10.0)
         self.assertAlmostEqual(cached["reports"][0]["dewp"], 5.0)
         self.assertEqual(cached["reports"][0]["slp"], 1012.3)
+        self.assertEqual(cached["reports"][0]["visib"], 7.0)
         self.assertTrue(cached["reports"][0]["receiptTimeEstimated"])
 
     def test_fractional_hrrr_coordinates(self) -> None:
@@ -832,6 +836,7 @@ class MetarSourceTest(unittest.TestCase):
             wspd=10,
             wdir=270,
             slp=1012.0,
+            visib="10+",
             altim=999.0,
             lat=39.5,
             lon=-100.5,
@@ -864,6 +869,7 @@ class MetarSourceTest(unittest.TestCase):
                     "UGRD10M": ("stat", [0.0, 5.0]),
                     "VGRD10M": ("stat", [0.0, 5.0]),
                     "MSLMA": ("stat", [100000.0, 1000.0]),
+                    "VIS": ("stat", [9.0, 1.0]),
                 }
             ).to_netcdf(normalization_path)
             output_path = directory / "metar_obs.npz"
@@ -881,7 +887,7 @@ class MetarSourceTest(unittest.TestCase):
             )
             restored = PointObservationSet.load_npz(output_path)
 
-        self.assertEqual(observations.channels, (121, 123, 124, 125, 128))
+        self.assertEqual(observations.channels, (121, 123, 124, 125, 128, 133))
         np.testing.assert_allclose(
             restored.locations[123],
             [[0.5115, 0.4787, 20.0]],
@@ -889,11 +895,24 @@ class MetarSourceTest(unittest.TestCase):
         )
         self.assertAlmostEqual(float(restored.values[123][0, 0]), 1.575, places=5)
         self.assertAlmostEqual(float(restored.values[121][0, 0]), 1.2, places=5)
+        expected_visibility = np.log1p(10.0 * 1609.344) - 9.0
+        self.assertAlmostEqual(
+            float(restored.values[133][0, 0]), expected_visibility, places=5
+        )
+        expected_visibility_variance = (
+            1609.344 / (1.0 + 10.0 * 1609.344)
+        ) ** 2
+        self.assertAlmostEqual(
+            float(restored.variances[133][0, 0]),
+            expected_visibility_variance,
+            places=7,
+        )
         self.assertAlmostEqual(float(restored.variances[123][0, 0]), 0.25)
         self.assertEqual(
             restored.metadata.attributes["station_ids_by_channel"]["123"],
             ["KAAA"],
         )
+        self.assertEqual(restored.metadata.attributes["transforms"], {"VIS": "log1p"})
 
 
 if __name__ == "__main__":

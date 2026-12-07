@@ -164,7 +164,18 @@ class _NormalizationCache:
             mean, std = self._stats[key]
             values = values * np.float32(std) + np.float32(mean)
 
-        transform = metadata.attributes.get("transform")
+        transforms = metadata.attributes.get("transforms", {})
+        if not isinstance(transforms, dict):
+            raise ValueError("Observation transforms metadata must be an object.")
+        transform = transforms.get(variable, metadata.attributes.get("transform"))
+        if (
+            transform in (None, "none")
+            and variable == "VIS"
+            and "log1p" in str(metadata.attributes.get("visibility_processing", ""))
+        ):
+            # Compatibility with METAR VIS archives written before the
+            # per-variable transforms metadata was added.
+            transform = "log1p"
         if transform in (None, "none"):
             return values
         if transform == "log1p":

@@ -102,20 +102,22 @@
       "options": {
         "endpoint": "https://aviationweather.gov/api/data/metar",
         "bbox": [20.0, -130.0, 55.0, -60.0],
-        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
+        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"],
         "channel_indices": {
           "MSLMA": 121,
           "T2M": 123,
           "UGRD10M": 124,
           "VGRD10M": 125,
-          "D2M": 128
+          "D2M": 128,
+          "VIS": 133
         },
         "error_stddevs": {
           "T2M": 1.0,
           "D2M": 1.5,
           "UGRD10M": 2.0,
           "VGRD10M": 2.0,
-          "MSLMA": 150.0
+          "MSLMA": 150.0,
+          "VIS": 1609.344
         },
         "require_receipt_time": true,
         "max_history_days": 30,

@@ -222,10 +222,11 @@ The AWC Data API retains only the previous 30 days. When an uncached analysis fa
 1. Converts temperature and dewpoint from Celsius to kelvin.
 2. Converts wind speed from knots and meteorological direction into eastward/northward metres per second. Variable-direction winds are omitted; calm winds remain zero.
 3. Uses reported `slp` for `MSLMA`, converted from hPa to Pa. Altimeter setting is never substituted for sea-level pressure.
-4. Projects station latitude/longitude directly into HRRR's Lambert conformal coordinate system and converts projected distance to fractional `(y, x)` grid coordinates. Stations outside the rectangular HRRR domain are rejected; coordinates inside the domain are not rounded or snapped to grid points.
-5. Normalizes `T2M`, `D2M`, `UGRD10M`, `VGRD10M`, and available `MSLMA` with the training statistics.
-6. Converts configured physical-space observation-error standard deviations to normalized-space variances.
-7. Writes station IDs, per-channel observation/receipt times, fractional grid coordinates, and API provenance in canonical metadata.
+4. Converts AWC `visib` and IEM `vsby` from statute miles to metres. Capped values such as AWC `10+` are retained at their reported lower bound, then transformed with `log(1 + VIS)` to match the model visibility channel.
+5. Projects station latitude/longitude directly into HRRR's Lambert conformal coordinate system and converts projected distance to fractional `(y, x)` grid coordinates. Stations outside the rectangular HRRR domain are rejected; coordinates inside the domain are not rounded or snapped to grid points.
+6. Normalizes `T2M`, `D2M`, `UGRD10M`, `VGRD10M`, available `MSLMA`, and transformed `VIS` with the training statistics.
+7. Converts configured physical-space observation-error standard deviations to normalized-space variances. Visibility error is propagated through the logarithmic transform with a first-order approximation.
+8. Writes station IDs, per-channel observation/receipt times, fractional grid coordinates, and API provenance in canonical metadata.
 
 The default channel mapping matches the current six-pressure-variable, 20-level model layout. If model channel ordering changes, update `options.channel_indices` and `options.surface_level` in the observation configuration.
 

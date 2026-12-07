@@ -29,6 +29,8 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
+from transform import log_transform_array
+
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import (
@@ -45,8 +47,9 @@ LOGGER = logging.getLogger(__name__)
 _AWC_METAR_ENDPOINT = "https://aviationweather.gov/api/data/metar"
 _IEM_ASOS_ENDPOINT = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 _KNOTS_TO_METERS_PER_SECOND = 0.5144444444444445
+_STATUTE_MILES_TO_METERS = 1609.344
 _SUPPORTED_VARIABLES = frozenset(
-    {"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"}
+    {"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"}
 )
 
 
@@ -156,7 +159,7 @@ def _parse_iem_asos_csv(body: bytes, bbox: Sequence[float]) -> list[dict[str, An
 
     reader = csv.DictReader(io.StringIO("\n".join(lines)))
     required_columns = {
-        "station", "valid", "lon", "lat", "tmpf", "dwpf", "drct", "sknt", "mslp"
+        "station", "valid", "lon", "lat", "tmpf", "dwpf", "drct", "sknt", "mslp", "vsby"
     }
     if reader.fieldnames is None or not required_columns.issubset(reader.fieldnames):
         raise ValueError(
@@ -197,6 +200,7 @@ def _parse_iem_asos_csv(body: bytes, bbox: Sequence[float]) -> list[dict[str, An
             ("drct", "wdir"),
             ("sknt", "wspd"),
             ("mslp", "slp"),
+            ("vsby", "visib"),
         ):
             value = _finite_number(row.get(source_name))
             if value is not None:
@@ -233,6 +237,7 @@ def _iem_request_url(
         ("data", "drct"),
         ("data", "sknt"),
         ("data", "mslp"),
+        ("data", "vsby"),
         ("sts", format_utc(window_start)),
         ("ets", format_utc(request_end)),
         ("tz", "Etc/UTC"),
@@ -546,6 +551,19 @@ def _finite_number(value: Any) -> float | None:
     return number if np.isfinite(number) else None
 
 
+def _visibility_meters(value: Any) -> float | None:
+    """Convert decoded METAR visibility in statute miles to metres."""
+    if isinstance(value, str):
+        value = value.strip()
+        if value.endswith("+"):
+            value = value[:-1]
+    visibility_miles = _finite_number(value)
+    if visibility_miles is None or visibility_miles < 0.0:
+        return None
+    visibility_meters = visibility_miles * _STATUTE_MILES_TO_METERS
+    return visibility_meters if visibility_meters <= 100_000.0 else None
+
+
 def _physical_values(report: Mapping[str, Any]) -> dict[str, float]:
     values: dict[str, float] = {}
     temperature = _finite_number(report.get("temp"))
@@ -560,6 +578,9 @@ def _physical_values(report: Mapping[str, Any]) -> dict[str, float]:
     sea_level_pressure = _finite_number(report.get("slp"))
     if sea_level_pressure is not None and 800.0 <= sea_level_pressure <= 1100.0:
         values["MSLMA"] = sea_level_pressure * 100.0
+    visibility = _visibility_meters(report.get("visib"))
+    if visibility is not None:
+        values["VIS"] = visibility
     return values
 
 
@@ -695,6 +716,11 @@ def prepare_metar_observations(
                 [physical_by_report[index][variable] for index in report_indices],
                 dtype=np.float32,
             )
+            model_space = (
+                log_transform_array(physical).astype(np.float32)
+                if variable == "VIS"
+                else physical
+            )
             locations[channel] = np.column_stack(
                 (
                     y_coordinates[report_indices],
@@ -702,11 +728,24 @@ def prepare_metar_observations(
                     np.full(len(report_indices), surface_level, dtype=np.float32),
                 )
             ).astype(np.float32)
-            values[channel] = ((physical - mean) / standard_deviation)[np.newaxis, :].astype(np.float32)
-            normalized_variance = (error_stddevs[variable] / standard_deviation) ** 2
-            variances[channel] = np.full(
-                values[channel].shape, normalized_variance, dtype=np.float32
-            )
+            values[channel] = (
+                (model_space - mean) / standard_deviation
+            )[np.newaxis, :].astype(np.float32)
+            if variable == "VIS":
+                # First-order propagation through log(1 + visibility) keeps
+                # the configured error in physical metres while matching the
+                # model's transformed visibility channel.
+                transformed_error = error_stddevs[variable] / (1.0 + physical)
+                variances[channel] = np.square(
+                    transformed_error / standard_deviation
+                )[np.newaxis, :].astype(np.float32)
+            else:
+                normalized_variance = (
+                    error_stddevs[variable] / standard_deviation
+                ) ** 2
+                variances[channel] = np.full(
+                    values[channel].shape, normalized_variance, dtype=np.float32
+                )
             key = str(channel)
             station_ids_by_channel[key] = [
                 str(selected_reports[index]["icaoId"]).upper() for index in report_indices
@@ -754,6 +793,10 @@ def prepare_metar_observations(
             "receipt_times_by_channel": receipt_times_by_channel,
             "fractional_grid_coordinates_by_channel": grid_coordinates_by_channel,
             "normalization_file": str(normalization_path),
+            "transforms": {"VIS": "log1p"} if "VIS" in variables else {},
+            "visibility_processing": (
+                "AWC visib/IEM vsby statute miles converted to metres, then log1p"
+            ),
             "time_selection": (
                 "newest_per_station_with_estimated_receipt_at_observation_time"
                 if asset.provider == "Iowa Environmental Mesonet ASOS archive"
