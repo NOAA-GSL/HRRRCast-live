@@ -62,7 +62,6 @@ def config(*, bands=(2, 14), before=90):
             "satellite": 16,
             "bands": list(bands),
             "variables": ["UGRD", "VGRD"],
-            "pressure_levels_hpa": LEVELS,
             "maximum_pressure_difference_hpa": 35,
             "error_stddevs": {"UGRD": 4.0, "VGRD": 4.0},
             "download_attempts": 1,

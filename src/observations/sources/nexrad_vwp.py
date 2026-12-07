@@ -32,6 +32,12 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import xarray as xr
 
+from ..channels import (
+    PRESSURE_LEVELS_HPA,
+    PRESSURE_VARIABLES,
+    pressure_channel,
+    pressure_level_height_pairs,
+)
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import (
@@ -49,7 +55,6 @@ _BUCKET = "unidata-nexrad-level3"
 _PRODUCT = "NVW"
 _PROVIDER = "NOAA NEXRAD via Unidata NODD"
 _PROVENANCE_SCHEMA = "noaa-nexrad-level3-vwp-cache-v1"
-_PRESSURE_VARIABLE_ORDER = ("UGRD", "VGRD", "VVEL", "TMP", "HGT", "SPFH")
 _SUPPORTED_VARIABLES = frozenset({"UGRD", "VGRD"})
 _KNOTS_TO_METERS_PER_SECOND = 0.5144444444444445
 _HUNDRED_FEET_TO_METERS = 30.48
@@ -964,27 +969,19 @@ def prepare_nexrad_vwp_observations(
     variables = tuple(str(value) for value in config.options.get("variables", ()))
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported NEXRAD VWP variables: {variables}.")
-    pressure_levels = np.asarray(config.options.get("pressure_levels_hpa", ()), dtype=np.float64)
-    model_heights = np.asarray(
-        config.options.get("model_level_heights_msl_m", ()), dtype=np.float64
+    level_height_pairs = pressure_level_height_pairs(
+        config.options.get("model_level_heights_msl_m", {})
     )
-    if (
-        pressure_levels.ndim != 1
-        or pressure_levels.size == 0
-        or model_heights.shape != pressure_levels.shape
-        or not np.all(np.isfinite(pressure_levels))
-        or not np.all(np.isfinite(model_heights))
-        or np.any(pressure_levels <= 0.0)
-        or np.any(model_heights < 0.0)
-    ):
-        raise ValueError(
-            "NEXRAD VWP requires equal-length positive pressure_levels_hpa and "
-            "finite model_level_heights_msl_m arrays."
-        )
-    if np.any(np.diff(pressure_levels) <= 0.0) or np.any(np.diff(model_heights) >= 0.0):
-        raise ValueError(
-            "NEXRAD VWP pressure levels must increase while configured MSL heights decrease."
-        )
+    pressure_levels = np.asarray(
+        [level for level, _ in level_height_pairs], dtype=np.int32
+    )
+    model_heights = np.asarray(
+        [height for _, height in level_height_pairs], dtype=np.float64
+    )
+    canonical_level_indices = np.asarray(
+        [PRESSURE_LEVELS_HPA.index(int(level)) for level in pressure_levels],
+        dtype=np.int32,
+    )
     if config.options.get("native_altitude_reference") != "msl":
         raise ValueError("NEXRAD VWP native_altitude_reference must explicitly be 'msl'.")
 
@@ -1028,26 +1025,28 @@ def prepare_nexrad_vwp_observations(
             if level.rms_knots > maximum_rms:
                 continue
             differences = np.abs(model_heights - level.height_msl_m)
-            level_index = int(np.argmin(differences))
-            if differences[level_index] > maximum_height_difference:
+            configured_level_index = int(np.argmin(differences))
+            if differences[configured_level_index] > maximum_height_difference:
                 continue
-            previous = candidates.get(level_index)
+            previous = candidates.get(configured_level_index)
             if previous is None or (
-                differences[level_index], level.rms_knots, level.height_msl_m
+                differences[configured_level_index], level.rms_knots, level.height_msl_m
             ) < (
-                abs(model_heights[level_index] - previous.height_msl_m),
+                abs(model_heights[configured_level_index] - previous.height_msl_m),
                 previous.rms_knots,
                 previous.height_msl_m,
             ):
-                candidates[level_index] = level
+                candidates[configured_level_index] = level
         if not candidates:
             continue
         included_profiles.append(profile)
-        for level_index, level in candidates.items():
+        for configured_level_index, level in candidates.items():
+            pressure_level = int(pressure_levels[configured_level_index])
+            level_index = int(canonical_level_indices[configured_level_index])
             for variable, value in (("UGRD", level.u_wind_mps), ("VGRD", level.v_wind_mps)):
                 if variable not in variables:
                     continue
-                channel = _PRESSURE_VARIABLE_ORDER.index(variable) * pressure_levels.size + level_index
+                channel = pressure_channel(variable, pressure_level)
                 locations.setdefault(channel, []).append(
                     [
                         float(coordinates[profile_index, 0]),
@@ -1074,8 +1073,8 @@ def prepare_nexrad_vwp_observations(
     normalized_variances: dict[int, np.ndarray] = {}
     with xr.open_dataset(normalization_path) as normalization:
         for channel, values_list in physical_values.items():
-            variable_index, level_index = divmod(channel, pressure_levels.size)
-            variable = _PRESSURE_VARIABLE_ORDER[variable_index]
+            variable_index, level_index = divmod(channel, len(PRESSURE_LEVELS_HPA))
+            variable = PRESSURE_VARIABLES[variable_index]
             mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
             values = np.asarray(values_list, dtype=np.float32)
             errors = np.asarray(physical_errors[channel], dtype=np.float32)
@@ -1095,8 +1094,11 @@ def prepare_nexrad_vwp_observations(
             "object_keys": list(asset.object_keys),
             "radar_ids": [profile.radar_id for profile in included_profiles],
             "product_generation_times": [format_utc(profile.generation_time) for profile in included_profiles],
-            "pressure_levels_hpa": pressure_levels.tolist(),
-            "model_level_heights_msl_m": model_heights.tolist(),
+            "pressure_levels_hpa": list(PRESSURE_LEVELS_HPA),
+            "model_level_heights_msl_m": {
+                str(int(level)): float(height)
+                for level, height in zip(pressure_levels, model_heights)
+            },
             "vertical_mapping": "nearest_explicit_configured_model_level_height_msl",
             "native_altitude_reference": "msl",
             "maximum_height_difference_m": maximum_height_difference,

@@ -250,7 +250,7 @@ Preparation currently reads mandatory-level pressure, temperature, dewpoint, geo
 
 For each station, the newest sounding inside the configured window is retained. MADIS pressure is converted according to its unit metadata to the model level convention in hPa. In the archived MADIS NetCDF files, `tdMan` is dewpoint depression in kelvin rather than dewpoint temperature, so dewpoint is derived as `tpMan - tdMan`. Temperature, height, dewpoint-derived specific humidity, and meteorological wind components are linearly interpolated in log pressure to the model's 20 pressure levels. Interpolation is omitted when the surrounding pressure gap exceeds `maximum_interpolation_gap_hpa`, and no vertical extrapolation is performed. Dewpoint is converted to specific humidity in kg/kg using vapor pressure and observed pressure. Wind is converted to eastward/northward metres per second.
 
-The model channel index is computed from its variable-major pressure layout: `UGRD`, `VGRD`, `VVEL`, `TMP`, `HGT`, and `SPFH`, each with all 20 levels. Radiosondes do not populate `VVEL`. Values are normalized with per-variable, per-level training statistics. Configured physical-space error standard deviations are divided by the corresponding training standard deviation and squared before storage. Metadata preserves stations, sounding times, levels, variables, interpolation policy, source URLs, and QC policy.
+The model channel index is computed from its variable-major pressure layout: `UGRD`, `VGRD`, `VVEL`, `TMP`, `HGT`, and `SPFH`, each with all 20 levels. Those pressure levels are fixed by `observations.channels.PRESSURE_LEVELS_HPA` rather than duplicated in source configuration. Radiosondes do not populate `VVEL`. Values are normalized with per-variable, per-level training statistics. Configured physical-space error standard deviations are divided by the corresponding training standard deviation and squared before storage. Metadata preserves stations, sounding times, levels, variables, interpolation policy, source URLs, and QC policy.
 
 The default uncertainty values are conservative starting points, not reused PREPBUFR weights. They should be calibrated against innovations and should eventually include representativeness, observation-age, terrain, vertical-interpolation, and duplicate-density inflation.
 
@@ -272,7 +272,7 @@ base U/V error before normalization.
 
 NVW does not report pressure. The implementation therefore does not perform an
 implicit standard-atmosphere conversion. `model_level_heights_msl_m` must be
-configured explicitly alongside `pressure_levels_hpa`, and
+configured explicitly as an object keyed by canonical pressure level, and
 `native_altitude_reference` must explicitly be `msl`. Each native level is
 assigned to the closest configured model-level height only within
 `maximum_height_difference_m`; at most one wind is retained per radar and
@@ -292,7 +292,7 @@ fractional HRRR coordinates.
 
 Native `levels` are metres above the instrument. Station elevation is added to
 obtain MSL height, then winds are assigned only to the nearest explicitly
-configured `model_level_heights_msl_m` within
+configured `model_level_heights_msl_m` pressure-to-height mapping within
 `maximum_height_difference_m`. No standard-atmosphere pressure conversion is
 performed. The same representative-height calibration warning as NEXRAD VWP
 applies. MADIS RASS values are virtual temperature and are retained out of the

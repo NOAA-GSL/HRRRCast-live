@@ -16,6 +16,7 @@ import numpy as np
 import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
+from observations.channels import pressure_channel
 from observations.schema import ObservationKind
 from observations.sources.nexrad_vwp import (
     NexradVwpAsset,
@@ -49,8 +50,7 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         "require_publication_time": True,
         "allow_partial_radars": True,
         "variables": ["UGRD", "VGRD"],
-        "pressure_levels_hpa": [900, 1000],
-        "model_level_heights_msl_m": [1000, 100],
+        "model_level_heights_msl_m": {"900": 1000, "1000": 100},
         "native_altitude_reference": "msl",
         "maximum_height_difference_m": 200,
         "maximum_rms_knots": 8,
@@ -376,7 +376,7 @@ class NexradVwpTest(unittest.TestCase):
             )
             normalization_path = directory / "normalization.nc"
             stats = np.asarray(
-                [[0.0, 0.0], [2.0, 2.0], [-100.0, -100.0], [100.0, 100.0]],
+                [np.zeros(20), np.full(20, 2), np.full(20, -100), np.full(20, 100)],
                 dtype=np.float32,
             )
             xr.Dataset(
@@ -405,11 +405,11 @@ class NexradVwpTest(unittest.TestCase):
                     output_path,
                     _config(radar_ids=["KJAX"]),
                 )
-            np.testing.assert_allclose(observations.values[0], [[-2.0]])
-            np.testing.assert_allclose(observations.values[1], [[4.0]])
-            np.testing.assert_allclose(observations.values[2], [[3.0]])
-            np.testing.assert_allclose(observations.values[3], [[0.0]])
-            np.testing.assert_allclose(observations.variances[0], [[2.25]])
+            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 900)], [[-2.0]])
+            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 1000)], [[4.0]])
+            np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 900)], [[3.0]])
+            np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 1000)], [[0.0]])
+            np.testing.assert_allclose(observations.variances[pressure_channel("UGRD", 900)], [[2.25]])
             self.assertTrue(output_path.is_file())
             self.assertEqual(
                 observations.metadata.attributes["vertical_mapping"],

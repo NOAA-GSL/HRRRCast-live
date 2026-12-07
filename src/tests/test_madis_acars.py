@@ -56,7 +56,6 @@ MODEL_PRESSURE_LEVELS = [
 def _config(**option_updates: object) -> ObservationSourceConfig:
     options: dict[str, object] = {
         "variables": ["UGRD", "VGRD", "TMP", "SPFH"],
-        "pressure_levels_hpa": MODEL_PRESSURE_LEVELS,
         "maximum_log_pressure_distance": 0.01,
         "maximum_pressure_difference_hpa": 5.0,
         "error_stddevs": {

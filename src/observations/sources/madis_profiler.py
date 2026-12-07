@@ -25,6 +25,12 @@ from urllib.request import Request, urlopen
 import numpy as np
 import xarray as xr
 
+from ..channels import (
+    PRESSURE_LEVELS_HPA,
+    PRESSURE_VARIABLES,
+    pressure_channel,
+    pressure_level_height_pairs,
+)
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc
@@ -35,7 +41,6 @@ _DEFAULT_ARCHIVE_ROOT = "/madisPublic1/data/archive"
 _DEFAULT_DATASET_PATH = "LDAD/profiler/netCDF"
 _DEFAULT_PROVIDER = "NOAA MADIS public profiler archive"
 _REJECTED_QC = frozenset({"X", "Q", "B", "k"})
-_PRESSURE_VARIABLE_ORDER = ("UGRD", "VGRD", "VVEL", "TMP", "HGT", "SPFH")
 _KNOTS_TO_MPS = 0.5144444444444445
 
 
@@ -277,12 +282,16 @@ def prepare_madis_profiler_observations(
 ) -> PointObservationSet:
     """Map QC-passing profiler U/V winds through explicit MSL model heights."""
     _validate_source(config, "preparation")
-    levels = np.asarray(config.options.get("pressure_levels_hpa", ()), dtype=np.float64)
-    model_heights = np.asarray(config.options.get("model_level_heights_msl_m", ()), dtype=np.float64)
-    if levels.ndim != 1 or levels.size == 0 or model_heights.shape != levels.shape:
-        raise ValueError("MADIS profiler requires equal pressure_levels_hpa and model_level_heights_msl_m arrays.")
-    if np.any(np.diff(levels) <= 0) or np.any(np.diff(model_heights) >= 0):
-        raise ValueError("Profiler pressure levels must increase while model MSL heights decrease.")
+    level_height_pairs = pressure_level_height_pairs(
+        config.options.get("model_level_heights_msl_m", {})
+    )
+    levels = np.asarray([level for level, _ in level_height_pairs], dtype=np.int32)
+    model_heights = np.asarray(
+        [height for _, height in level_height_pairs], dtype=np.float64
+    )
+    canonical_level_indices = np.asarray(
+        [PRESSURE_LEVELS_HPA.index(int(level)) for level in levels], dtype=np.int32
+    )
     if config.options.get("native_altitude_reference") != "agl_plus_station_elevation_to_msl":
         raise ValueError("MADIS profiler native_altitude_reference must be 'agl_plus_station_elevation_to_msl'.")
     variables = tuple(str(value) for value in config.options.get("variables", ()))
@@ -320,7 +329,9 @@ def prepare_madis_profiler_observations(
         u_qc = np.asarray(profile["u_qc"]).astype("U1")
         v_qc = np.asarray(profile["v_qc"]).astype("U1")
         added = False
-        for level_index, model_height in enumerate(model_heights):
+        for configured_level_index, model_height in enumerate(model_heights):
+            level = int(levels[configured_level_index])
+            level_index = int(canonical_level_indices[configured_level_index])
             differences = np.abs(heights_msl - model_height)
             order = np.argsort(np.where(np.isfinite(differences), differences, np.inf))
             selected: int | None = None
@@ -342,7 +353,7 @@ def prepare_madis_profiler_observations(
             for variable, physical in (("UGRD", u_winds[selected]), ("VGRD", v_winds[selected])):
                 if variable not in variables:
                     continue
-                channel = _PRESSURE_VARIABLE_ORDER.index(variable) * levels.size + level_index
+                channel = pressure_channel(variable, level)
                 locations.setdefault(channel, []).append([float(coordinates[profile_index, 0]), float(coordinates[profile_index, 1]), float(level_index)])
                 values.setdefault(channel, []).append(float(physical))
                 native_heights.setdefault(channel, []).append(float(heights_msl[selected]))
@@ -357,8 +368,8 @@ def prepare_madis_profiler_observations(
     normalized_variances: dict[int, np.ndarray] = {}
     with xr.open_dataset(normalization_path) as normalization:
         for channel, physical_values in values.items():
-            variable_index, level_index = divmod(channel, levels.size)
-            variable = _PRESSURE_VARIABLE_ORDER[variable_index]
+            variable_index, level_index = divmod(channel, len(PRESSURE_LEVELS_HPA))
+            variable = PRESSURE_VARIABLES[variable_index]
             mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
             array = np.asarray(physical_values, dtype=np.float32)
             error = float(error_stddevs.get(variable, 3.0))
@@ -381,8 +392,11 @@ def prepare_madis_profiler_observations(
             "stations": [profile["station"] for profile in used_profiles],
             "station_types": [profile["station_type"] for profile in used_profiles],
             "variables": list(variables),
-            "pressure_levels_hpa": levels.tolist(),
-            "model_level_heights_msl_m": model_heights.tolist(),
+            "pressure_levels_hpa": list(PRESSURE_LEVELS_HPA),
+            "model_level_heights_msl_m": {
+                str(int(level)): float(height)
+                for level, height in zip(levels, model_heights)
+            },
             "vertical_mapping": "nearest_explicit_model_height_msl",
             "native_altitude_reference": "instrument_level_agl_plus_station_elevation_msl",
             "maximum_height_difference_m": tolerance,

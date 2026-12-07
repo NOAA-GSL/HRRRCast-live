@@ -19,6 +19,7 @@ import warnings
 import numpy as np
 import xarray as xr
 
+from ..channels import PRESSURE_LEVELS_HPA, PRESSURE_VARIABLES, pressure_channel
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import (
@@ -35,7 +36,6 @@ _DEFAULT_ENDPOINT = "https://madis-data.ncep.noaa.gov"
 _DEFAULT_ARCHIVE_ROOT = "/madisPublic1/data/archive"
 _DEFAULT_DATASET_PATH = "point/acars/netcdf"
 _DEFAULT_PROVIDER = "NOAA MADIS public ACARS archive"
-_PRESSURE_VARIABLE_ORDER = ("UGRD", "VGRD", "VVEL", "TMP", "HGT", "SPFH")
 _SUPPORTED_VARIABLES = frozenset({"UGRD", "VGRD", "TMP", "SPFH"})
 _REJECTED_QC = frozenset({"X", "Q", "B"})
 
@@ -335,10 +335,6 @@ def _specific_humidity(dewpoint_kelvin: float, pressure_hpa: float) -> float:
     return 0.622 * vapor_pressure / max(pressure_hpa - 0.378 * vapor_pressure, 1.0)
 
 
-def _channel_index(variable: str, level_index: int, level_count: int) -> int:
-    return _PRESSURE_VARIABLE_ORDER.index(variable) * level_count + level_index
-
-
 def _nearest_level_index(
     pressure_hpa: float,
     levels_hpa: Sequence[float],
@@ -556,9 +552,7 @@ def prepare_madis_acars_observations(
     """Prepare QC-passing ACARS reports as normalized pressure-level points."""
     _validate_source(config, "preparation")
 
-    levels = tuple(float(value) for value in config.options.get("pressure_levels_hpa", ()))
-    if not levels or any(not np.isfinite(value) or value <= 0 for value in levels):
-        raise ValueError("MADIS ACARS pressure_levels_hpa must contain positive values.")
+    levels = PRESSURE_LEVELS_HPA
 
     variables = tuple(str(value) for value in config.options.get("variables", ()))
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
@@ -630,7 +624,7 @@ def prepare_madis_acars_observations(
                 value = report["values"].get(variable)
                 if value is None:
                     continue
-                channel = _channel_index(variable, level_index, len(levels))
+                channel = pressure_channel(variable, levels[level_index])
                 locations.setdefault(channel, []).append(
                     [
                         float(coordinates[record_index, 0]),
@@ -644,8 +638,8 @@ def prepare_madis_acars_observations(
                 )
 
         for channel, values_list in physical_values.items():
-            variable_index, level_index = divmod(channel, len(levels))
-            variable = _PRESSURE_VARIABLE_ORDER[variable_index]
+            variable_index, level_index = divmod(channel, len(PRESSURE_LEVELS_HPA))
+            variable = PRESSURE_VARIABLES[variable_index]
             mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
             values = np.asarray(values_list, dtype=np.float32)
             normalized_values[channel] = ((values - mean) / standard_deviation)[None, :].astype(
@@ -682,7 +676,7 @@ def prepare_madis_acars_observations(
             "raw_files": [str(path) for path in asset.paths],
             "request_urls": list(asset.request_urls),
             "retrieved_at": format_utc(asset.retrieved_at),
-            "pressure_levels_hpa": list(levels),
+            "pressure_levels_hpa": list(PRESSURE_LEVELS_HPA),
             "variables": list(variables),
             "observation_times": {str(key): value for key, value in observation_times.items()},
             "madis_qc_rejected_descriptors": sorted(_REJECTED_QC),

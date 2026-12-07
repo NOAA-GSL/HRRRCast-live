@@ -22,6 +22,7 @@ from typing import Any, Protocol, Sequence
 import numpy as np
 import xarray as xr
 
+from ..channels import PRESSURE_LEVELS_HPA, pressure_channel
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import (
@@ -38,7 +39,6 @@ LOGGER = logging.getLogger(__name__)
 _DEFAULT_PRODUCT = "ABI-L2-DMWF"
 _DEFAULT_PROVIDER = "NOAA GOES-R public AWS archive"
 _BAND_PATTERN = re.compile(r"-M\d+C(?P<band>\d{2})_")
-_PRESSURE_VARIABLE_ORDER = ("UGRD", "VGRD", "VVEL", "TMP", "HGT", "SPFH")
 _SUPPORTED_VARIABLES = ("UGRD", "VGRD")
 _J2000_EPOCH = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
 
@@ -315,10 +315,6 @@ def _normalization_stats(
     return mean, standard_deviation
 
 
-def _channel(variable: str, level_index: int, level_count: int) -> int:
-    return _PRESSURE_VARIABLE_ORDER.index(variable) * level_count + level_index
-
-
 def _observation_times(dataset: xr.Dataset) -> np.ndarray:
     if "time" not in dataset:
         raise ValueError("GOES winds file is missing time.")
@@ -411,9 +407,7 @@ def prepare_goes_winds_observations(
 ) -> PointObservationSet:
     """QC, pressure-map, normalize, and serialize GOES DMW vectors."""
     _validate_source(config, "preparation")
-    levels = tuple(float(value) for value in config.options.get("pressure_levels_hpa", ()))
-    if not levels or any(not np.isfinite(level) or level <= 0 for level in levels):
-        raise ValueError("GOES winds pressure_levels_hpa must contain positive values.")
+    levels = PRESSURE_LEVELS_HPA
     variables = tuple(str(value) for value in config.options.get("variables", _SUPPORTED_VARIABLES))
     if not variables or set(variables) - set(_SUPPORTED_VARIABLES):
         raise ValueError(f"Unsupported GOES winds variables: {variables}.")
@@ -457,7 +451,7 @@ def prepare_goes_winds_observations(
                 selected = keep & (nearest_level == level_index)
                 if not np.any(selected):
                     continue
-                channel = _channel(variable, level_index, len(levels))
+                channel = pressure_channel(variable, levels[level_index])
                 mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
                 locations[channel] = np.column_stack(
                     (
@@ -497,7 +491,7 @@ def prepare_goes_winds_observations(
             "object_keys": list(asset.object_keys),
             "bands": sorted(set(vectors["band"].astype(int).tolist())),
             "variables": list(variables),
-            "pressure_levels_hpa": list(levels),
+            "pressure_levels_hpa": list(PRESSURE_LEVELS_HPA),
             "maximum_pressure_difference_hpa": maximum_difference,
             "quality_policy": "DQF equals zero",
             "channel_bands": channel_bands,

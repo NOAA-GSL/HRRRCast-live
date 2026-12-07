@@ -149,6 +149,9 @@ class ObservationConfigTest(unittest.TestCase):
         mrms_qpe = config.get_source("mrms_qpe")
         metar = config.get_source("metar")
         acars = config.get_source("madis_acars")
+        profiler = config.get_source("madis_profiler")
+        nexrad_vwp = config.get_source("nexrad_vwp")
+        goes_winds = config.get_source("goes_winds")
 
         self.assertTrue(goes.enabled)
         self.assertEqual(goes.representation.value, "dense")
@@ -190,6 +193,16 @@ class ObservationConfigTest(unittest.TestCase):
         self.assertTrue(acars.enabled)
         self.assertEqual(acars.source_type, "madis_acars")
         self.assertEqual(acars.options["dataset_path"], "point/acars/netcdf")
+        for source in (
+            config.get_source("madis_radiosonde"),
+            acars,
+            profiler,
+            nexrad_vwp,
+            goes_winds,
+        ):
+            self.assertNotIn("pressure_levels_hpa", source.options)
+        self.assertIsInstance(profiler.options["model_level_heights_msl_m"], dict)
+        self.assertIsInstance(nexrad_vwp.options["model_level_heights_msl_m"], dict)
 
     def test_configuration_round_trip(self) -> None:
         config = ObservationPipelineConfig.load_json(DEFAULT_OBSERVATION_CONFIG)
@@ -443,7 +456,6 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
                 },
                 "options": {
                     "variables": list(variables),
-                    "pressure_levels_hpa": MODEL_PRESSURE_LEVELS,
                     "maximum_interpolation_gap_hpa": 100,
                     "error_stddevs": {"TMP": 1.0, "SPFH": 0.001},
                     "download_attempts": 1,

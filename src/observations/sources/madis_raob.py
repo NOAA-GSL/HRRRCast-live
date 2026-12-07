@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 import numpy as np
 import xarray as xr
 
+from ..channels import PRESSURE_LEVELS_HPA, PRESSURE_VARIABLES, pressure_channel
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import (
@@ -33,7 +34,6 @@ LOGGER = logging.getLogger(__name__)
 _DEFAULT_ENDPOINT = "https://madis-data.ncep.noaa.gov"
 _DEFAULT_ARCHIVE_ROOT = "/madisPublic1/data/archive"
 _DEFAULT_DATASET_PATH = "point/raob/netcdf"
-_PRESSURE_VARIABLE_ORDER = ("UGRD", "VGRD", "VVEL", "TMP", "HGT", "SPFH")
 _SUPPORTED_VARIABLES = frozenset({"UGRD", "VGRD", "TMP", "HGT", "SPFH"})
 _REJECTED_QC = frozenset({"X", "Q", "B"})
 
@@ -330,10 +330,6 @@ def _interpolate_profile(
     return float(values[lower] + weight * (values[upper] - values[lower]))
 
 
-def _channel_index(variable: str, level_index: int, level_count: int) -> int:
-    return _PRESSURE_VARIABLE_ORDER.index(variable) * level_count + level_index
-
-
 def _read_soundings(
     paths: Iterable[Path],
     analysis_time: datetime,
@@ -409,9 +405,7 @@ def prepare_madis_radiosonde_observations(
     config: ObservationSourceConfig,
 ) -> PointObservationSet:
     """Interpolate QC-passing soundings to model pressure levels and serialize."""
-    levels = tuple(float(value) for value in config.options.get("pressure_levels_hpa", ()))
-    if not levels or any(not np.isfinite(value) or value <= 0 for value in levels):
-        raise ValueError("MADIS radiosonde pressure_levels_hpa must contain positive values.")
+    levels = PRESSURE_LEVELS_HPA
     variables = tuple(str(value) for value in config.options.get("variables", ()))
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported MADIS radiosonde variables: {variables}.")
@@ -469,7 +463,7 @@ def prepare_madis_radiosonde_observations(
                     )
                     if value is None:
                         continue
-                    channel = _channel_index(variable, level_index, len(levels))
+                    channel = pressure_channel(variable, level)
                     locations.setdefault(channel, []).append(
                         [
                             float(fractional_coordinates[record_index, 0]),
@@ -482,8 +476,8 @@ def prepare_madis_radiosonde_observations(
                     observation_times.setdefault(channel, []).append(format_utc(record["time"]))
 
         for channel, values_list in physical_values.items():
-            variable_index, level_index = divmod(channel, len(levels))
-            variable = _PRESSURE_VARIABLE_ORDER[variable_index]
+            variable_index, level_index = divmod(channel, len(PRESSURE_LEVELS_HPA))
+            variable = PRESSURE_VARIABLES[variable_index]
             mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
             values = np.asarray(values_list, dtype=np.float32)
             normalized_values[channel] = ((values - mean) / standard_deviation)[None, :].astype(np.float32)
@@ -512,7 +506,7 @@ def prepare_madis_radiosonde_observations(
             "raw_files": [str(path) for path in asset.paths],
             "request_urls": list(asset.request_urls),
             "retrieved_at": format_utc(asset.retrieved_at),
-            "pressure_levels_hpa": list(levels),
+            "pressure_levels_hpa": list(PRESSURE_LEVELS_HPA),
             "physical_units": {"SPFH": "kg kg-1"},
             "variables": list(variables),
             "station_ids": {str(key): value for key, value in station_ids.items()},

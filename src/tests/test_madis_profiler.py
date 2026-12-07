@@ -10,6 +10,7 @@ import numpy as np
 import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
+from observations.channels import pressure_channel
 from observations.schema import ObservationKind
 from observations.sources.madis_profiler import (
     MadisProfilerAsset,
@@ -30,7 +31,7 @@ def config() -> ObservationSourceConfig:
         assimilation_window=AssimilationWindowConfig(60, 0),
         options={
             "dataset_path": "LDAD/profiler/netCDF", "variables": ["UGRD", "VGRD"],
-            "pressure_levels_hpa": LEVELS, "model_level_heights_msl_m": HEIGHTS,
+            "model_level_heights_msl_m": dict(zip(LEVELS, HEIGHTS)),
             "native_altitude_reference": "agl_plus_station_elevation_to_msl",
             "maximum_height_difference_m": 150, "error_stddevs": {"UGRD": 3, "VGRD": 3},
             "download_attempts": 1, "download_retry_seconds": 0, "grid_id": "hrrr-conus",
@@ -74,14 +75,17 @@ class MadisProfilerTest(unittest.TestCase):
             grid = directory / "grid.npz"
             np.savez(grid, lats=np.asarray([[39, 39], [40, 40]], dtype="f4"), lons=np.asarray([[-101, -100], [-101, -100]], dtype="f4"))
             normalization = directory / "normalization.nc"
-            stats = np.asarray([[0, 0], [2, 2], [-100, -100], [100, 100]], dtype="f4")
+            stats = np.asarray(
+                [np.zeros(20), np.full(20, 2), np.full(20, -100), np.full(20, 100)],
+                dtype="f4",
+            )
             xr.Dataset({"UGRD": (("stat", "level"), stats), "VGRD": (("stat", "level"), stats)}).to_netcdf(normalization)
             asset = MadisProfilerAsset((raw,), ("test",), ANALYSIS)
             output = directory / "obs.npz"
             observations = prepare_madis_profiler_observations(asset, ANALYSIS, grid, normalization, output, config())
-            np.testing.assert_allclose(observations.values[0], [[20 * 0.5144444444444445 / 2]])
-            np.testing.assert_allclose(observations.values[2], [[-10 * 0.5144444444444445 / 2]])
-            np.testing.assert_allclose(observations.values[1], [[10 * 0.5144444444444445 / 2]])
+            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 900)], [[20 * 0.5144444444444445 / 2]])
+            np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 900)], [[-10 * 0.5144444444444445 / 2]])
+            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 1000)], [[10 * 0.5144444444444445 / 2]])
             self.assertEqual(observations.metadata.attributes["rass_temperature_policy"], "not_assimilated_requires_virtual_temperature_operator")
             self.assertTrue(output.is_file())
 
