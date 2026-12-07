@@ -159,6 +159,23 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 "goes_winds_obs.npz",
             ],
         )
+        weights_by_source = {
+            call.kwargs["source_config"].source_id: call.kwargs["weights_file"]
+            for call in mocked.call_args_list
+        }
+        self.assertEqual(
+            weights_by_source["goes_abi"],
+            Path(directory) / "goes_to_hrrr_weights.nc",
+        )
+        self.assertEqual(
+            weights_by_source["mrms"],
+            Path(directory) / "mrms_to_hrrr_weights.nc",
+        )
+        self.assertEqual(
+            weights_by_source["mrms_qpe"],
+            Path(directory) / "mrms_qpe_to_hrrr_weights.nc",
+        )
+        self.assertIsNone(weights_by_source["metar"])
 
     def test_optional_acars_unavailability_is_logged_without_traceback(self) -> None:
         def fake_prepare(**kwargs):

@@ -413,7 +413,7 @@ def prepare_goes_observations(
             lon=(("y", "x"), source_longitudes),
         )
         if weights_path is None:
-            weights_path = Path(output_path).with_name("goes_to_hrrr_weights.nc")
+            weights_path = Path("goes_to_hrrr_weights.nc")
         regridder = make_xesmf_regridder(
             source_latitudes,
             source_longitudes,

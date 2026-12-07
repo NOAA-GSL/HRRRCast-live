@@ -457,7 +457,7 @@ def prepare_mrms_observations(
     )
     method = str(options.get("regrid_method", "nearest_s2d"))
     if weights_path is None:
-        weights_path = Path(output_path).with_name("mrms_to_hrrr_weights.nc")
+        weights_path = Path("mrms_to_hrrr_weights.nc")
     weights_path = Path(weights_path)
     regridder = make_xesmf_regridder(
         source_latitudes,

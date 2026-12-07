@@ -315,7 +315,7 @@ def prepare_mrms_qpe_observations(
     )
     method = str(options.get("regrid_method", "bilinear"))
     if weights_path is None:
-        weights_path = Path(output_path).with_name("mrms_qpe_to_hrrr_weights.nc")
+        weights_path = Path("mrms_qpe_to_hrrr_weights.nc")
     weights_path = Path(weights_path)
     regridder = make_xesmf_regridder(
         source_latitudes,

@@ -64,6 +64,12 @@ from utils import setup_logging
 
 LOGGER = logging.getLogger(__name__)
 
+_DEFAULT_REGRID_WEIGHTS = {
+    "goes_abi": "goes_to_hrrr_weights.nc",
+    "mrms": "mrms_to_hrrr_weights.nc",
+    "mrms_qpe": "mrms_qpe_to_hrrr_weights.nc",
+}
+
 
 def _selected_sources(
     pipeline_config: ObservationPipelineConfig,
@@ -361,6 +367,11 @@ def prepare_observations(
             analysis_time.isoformat(),
         )
         output_path = prepared_directory / f"{source_config.source_id}_obs.npz"
+        source_weights_file = weights_file
+        if source_weights_file is None:
+            weights_name = _DEFAULT_REGRID_WEIGHTS.get(source_config.source_type)
+            if weights_name is not None:
+                source_weights_file = Path(output_dir) / weights_name
         try:
             _prepare_source(
                 source_config=source_config,
@@ -370,7 +381,7 @@ def prepare_observations(
                 hrrr_grid_file=hrrr_grid_file,
                 normalization_file=normalization_file,
                 raw_file=raw_file,
-                weights_file=weights_file,
+                weights_file=source_weights_file,
             )
         except MadisAcarsAvailabilityError as exc:
             if source_config.required or source_ids is not None:
