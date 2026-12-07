@@ -88,6 +88,7 @@ class ObservationPlottingTest(unittest.TestCase):
             )
             self.assertEqual(point_count, 1)
             self.assertEqual(len(axis.collections), 1)
+            self.assertEqual(axis.get_legend().get_texts()[0].get_text(), "metar obs (n=1)")
             plt.close(figure)
 
             figure, axis = plt.subplots()
@@ -104,6 +105,7 @@ class ObservationPlottingTest(unittest.TestCase):
             )
             self.assertEqual(dense_count, 4)
             self.assertGreater(len(axis.collections), 0)
+            self.assertEqual(axis.get_legend().get_texts()[0].get_text(), "mrms obs (n=4)")
             plt.close(figure)
 
     def test_normalized_point_values_are_plotted_in_physical_units(self) -> None:

@@ -276,6 +276,7 @@ class ObservationOverlay:
                     finite = np.isfinite(values) & np.isfinite(latitudes) & np.isfinite(longitudes)
                     if not np.any(finite):
                         continue
+                    source_count = int(np.count_nonzero(finite))
                     ax.scatter(
                         longitudes[finite],
                         latitudes[finite],
@@ -289,10 +290,10 @@ class ObservationOverlay:
                         edgecolors="black",
                         linewidths=0.45,
                         zorder=8,
-                        label=f"{data.metadata.source_id} obs",
+                        label=f"{data.metadata.source_id} obs (n={source_count})",
                     )
                     point_source_index += 1
-                    count += int(np.count_nonzero(finite))
+                    count += source_count
                 else:
                     variables = data.metadata.attributes.get("variables")
                     if variables is None:
@@ -351,7 +352,7 @@ class ObservationOverlay:
                         ax.clabel(contours, inline=True, fontsize=5, fmt="%g")
                         # A proxy artist gives dense contours a useful legend entry.
                         ax.plot([], [], color="black", linestyle="dashed", linewidth=0.8,
-                                label=f"{data.metadata.source_id} obs")
+                            label=f"{data.metadata.source_id} obs (n={valid_count})")
                     count += valid_count
             except (IndexError, KeyError, OSError, TypeError, ValueError):
                 LOGGER.warning(
