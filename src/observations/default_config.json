@@ -103,14 +103,6 @@
         "endpoint": "https://aviationweather.gov/api/data/metar",
         "bbox": [20.0, -130.0, 55.0, -60.0],
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"],
-        "channel_indices": {
-          "MSLMA": 121,
-          "T2M": 123,
-          "UGRD10M": 124,
-          "VGRD10M": 125,
-          "D2M": 128,
-          "VIS": 133
-        },
         "error_stddevs": {
           "T2M": 1.0,
           "D2M": 1.5,
@@ -179,13 +171,6 @@
         "archive_root": "/madisPublic1/data/archive",
         "dataset_path": "LDAD/mesonet/netCDF",
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
-        "channel_indices": {
-          "MSLMA": 121,
-          "T2M": 123,
-          "UGRD10M": 124,
-          "VGRD10M": 125,
-          "D2M": 128
-        },
         "error_stddevs": {
           "T2M": 1.2,
           "D2M": 1.8,
@@ -254,13 +239,6 @@
         "archive_root": "/madisPublic1/data/archive",
         "dataset_path": "point/maritime/netcdf",
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
-        "channel_indices": {
-          "MSLMA": 121,
-          "T2M": 123,
-          "UGRD10M": 124,
-          "VGRD10M": 125,
-          "D2M": 128
-        },
         "error_stddevs": {
           "MSLMA": 150.0,
           "T2M": 1.2,
@@ -321,13 +299,6 @@
         "endpoint": "https://www.ndbc.noaa.gov/data/realtime2",
         "bbox": [20.0, -130.0, 55.0, -60.0],
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
-        "channel_indices": {
-          "MSLMA": 121,
-          "T2M": 123,
-          "UGRD10M": 124,
-          "VGRD10M": 125,
-          "D2M": 128
-        },
         "error_stddevs": {
           "MSLMA": 150.0,
           "T2M": 1.2,
@@ -394,10 +365,6 @@
         "bounding_box": [-130, 20, -60, 55],
         "token_env": "EARTHDATA_TOKEN",
         "variables": ["UGRD10M", "VGRD10M"],
-        "channel_indices": {
-          "UGRD10M": 124,
-          "VGRD10M": 125
-        },
         "direction_convention": "oceanographic_to_degrees_true",
         "quality_reject_mask": 7856832,
         "quality_required": true,

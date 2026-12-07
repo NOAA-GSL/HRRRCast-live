@@ -27,6 +27,7 @@ import warnings
 import numpy as np
 import xarray as xr
 
+from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import (
@@ -574,23 +575,17 @@ def _configured_variables(
             )
         raise ValueError(f"Unsupported MADIS mesonet variables: {unsupported}.")
 
-    raw_channels = config.options.get("channel_indices")
     raw_errors = config.options.get("error_stddevs")
-    if not isinstance(raw_channels, Mapping) or not isinstance(raw_errors, Mapping):
-        raise ValueError("MADIS mesonet channel_indices and error_stddevs must be objects.")
-    channel_indices = {str(key): int(value) for key, value in raw_channels.items()}
+    if not isinstance(raw_errors, Mapping):
+        raise ValueError("MADIS mesonet error_stddevs must be an object.")
+    channel_indices = surface_channel_indices(variables)
     error_stddevs = {str(key): float(value) for key, value in raw_errors.items()}
-    missing_channels = sorted(set(variables) - channel_indices.keys())
     missing_errors = sorted(set(variables) - error_stddevs.keys())
-    if missing_channels or missing_errors:
+    if missing_errors:
         raise ValueError(
-            "MADIS mesonet mappings are incomplete; missing channels "
-            f"{missing_channels}, missing error stddevs {missing_errors}."
+            "MADIS mesonet error_stddevs is incomplete; missing variables "
+            f"{missing_errors}."
         )
-    if any(channel_indices[name] < 0 for name in variables):
-        raise ValueError("MADIS mesonet channel indices must be non-negative.")
-    if len({channel_indices[name] for name in variables}) != len(variables):
-        raise ValueError("MADIS mesonet variables must use unique channel indices.")
     if any(
         not np.isfinite(error_stddevs[name]) or error_stddevs[name] <= 0.0
         for name in variables

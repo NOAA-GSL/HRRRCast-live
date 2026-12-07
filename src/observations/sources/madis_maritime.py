@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 import numpy as np
 import xarray as xr
 
+from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc
@@ -174,8 +175,8 @@ def prepare_madis_maritime_observations(
     _validate_source(config, "preparation")
     variables = tuple(str(value) for value in config.options.get("variables", ()))
     if not variables or set(variables) - _SUPPORTED_VARIABLES: raise ValueError(f"Unsupported MADIS maritime variables: {variables}.")
-    channels = config.options.get("channel_indices", {}); errors = config.options.get("error_stddevs", {})
-    if not isinstance(channels, Mapping) or not isinstance(errors, Mapping): raise ValueError("MADIS maritime channels and errors must be objects.")
+    channels = surface_channel_indices(variables); errors = config.options.get("error_stddevs", {})
+    if not isinstance(errors, Mapping): raise ValueError("MADIS maritime error_stddevs must be an object.")
     analysis = as_utc(analysis_time); start = analysis - timedelta(minutes=config.assimilation_window.before_minutes); end = analysis + timedelta(minutes=config.assimilation_window.after_minutes)
     selected: dict[tuple[str, int], dict[str, object]] = {}
     for path in asset.paths:

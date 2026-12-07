@@ -31,6 +31,7 @@ import numpy as np
 
 from transform import log_transform_array
 
+from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import (
@@ -618,22 +619,7 @@ def prepare_metar_observations(
     unsupported = sorted(set(variables) - _SUPPORTED_VARIABLES)
     if unsupported:
         raise ValueError(f"Unsupported METAR variables: {unsupported}.")
-    if "channel_indices" not in config.options:
-        raise ValueError("METAR configuration must define options.channel_indices.")
-    channel_indices = {
-        str(key): int(value)
-        for key, value in dict(config.options["channel_indices"]).items()
-    }
-    missing_channels = sorted(set(variables) - channel_indices.keys())
-    if missing_channels:
-        raise ValueError(
-            "METAR channel_indices is missing configured variables: "
-            f"{missing_channels}."
-        )
-    if any(channel_indices[variable] < 0 for variable in variables):
-        raise ValueError("METAR channel indices must be non-negative.")
-    if len({channel_indices[variable] for variable in variables}) != len(variables):
-        raise ValueError("Configured METAR variables must use unique channel indices.")
+    channel_indices = surface_channel_indices(variables)
 
     if "error_stddevs" not in config.options:
         raise ValueError("METAR configuration must define options.error_stddevs.")

@@ -22,7 +22,10 @@ from observations import (
     ObservationSourceConfig,
     ObservationKind,
     PointObservationSet,
+    pressure_channel,
     regrid_masked,
+    surface_channel,
+    surface_channel_indices,
 )
 from observations.sources import (
     MadisRadiosondeAsset,
@@ -51,6 +54,24 @@ MODEL_PRESSURE_LEVELS = [
     200, 300, 350, 400, 450, 500, 550, 600, 650, 700,
     750, 800, 825, 850, 875, 900, 925, 950, 975, 1000,
 ]
+
+
+class ObservationChannelLayoutTest(unittest.TestCase):
+    def test_surface_channels_are_derived_from_variable_names(self) -> None:
+        self.assertEqual(surface_channel("MSLMA"), 121)
+        self.assertEqual(surface_channel("T2M"), 123)
+        self.assertEqual(
+            surface_channel_indices(("UGRD10M", "VGRD10M")),
+            {"UGRD10M": 124, "VGRD10M": 125},
+        )
+
+    def test_pressure_channels_are_derived_from_name_and_level(self) -> None:
+        self.assertEqual(pressure_channel("UGRD", 200), 0)
+        self.assertEqual(pressure_channel("SPFH", 1000), 119)
+
+    def test_unknown_variables_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unknown model surface variable"):
+            surface_channel("NOT_A_MODEL_VARIABLE")
 
 
 class ObservationSchemaTest(unittest.TestCase):
@@ -598,14 +619,6 @@ class MetarSourceTest(unittest.TestCase):
     def config(**options) -> ObservationSourceConfig:
         merged_options = {
             "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"],
-            "channel_indices": {
-                "MSLMA": 121,
-                "T2M": 123,
-                "UGRD10M": 124,
-                "VGRD10M": 125,
-                "D2M": 128,
-                "VIS": 133,
-            },
             "error_stddevs": {
                 "T2M": 1.0,
                 "D2M": 1.5,

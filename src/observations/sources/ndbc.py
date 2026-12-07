@@ -29,6 +29,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import xarray as xr
 
+from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import (
@@ -602,23 +603,16 @@ def _configured_variables(
     unsupported = sorted(set(variables) - _SUPPORTED_VARIABLES)
     if unsupported:
         raise ValueError(f"Unsupported NDBC variables: {unsupported}.")
-    raw_channels = config.options.get("channel_indices")
     raw_errors = config.options.get("error_stddevs")
-    if not isinstance(raw_channels, Mapping) or not isinstance(raw_errors, Mapping):
-        raise ValueError("NDBC channel_indices and error_stddevs must be objects.")
-    channels = {str(key): int(value) for key, value in raw_channels.items()}
+    if not isinstance(raw_errors, Mapping):
+        raise ValueError("NDBC error_stddevs must be an object.")
+    channels = surface_channel_indices(variables)
     errors = {str(key): float(value) for key, value in raw_errors.items()}
-    missing_channels = sorted(set(variables) - channels.keys())
     missing_errors = sorted(set(variables) - errors.keys())
-    if missing_channels or missing_errors:
+    if missing_errors:
         raise ValueError(
-            f"NDBC mappings are incomplete; missing channels {missing_channels}, "
-            f"missing error stddevs {missing_errors}."
+            f"NDBC error_stddevs is incomplete; missing error stddevs {missing_errors}."
         )
-    if any(channels[name] < 0 for name in variables):
-        raise ValueError("NDBC channel indices must be non-negative.")
-    if len({channels[name] for name in variables}) != len(variables):
-        raise ValueError("NDBC variables must use unique channel indices.")
     if any(not np.isfinite(errors[name]) or errors[name] <= 0.0 for name in variables):
         raise ValueError("NDBC physical error stddevs must be finite and positive.")
     return variables, channels, errors

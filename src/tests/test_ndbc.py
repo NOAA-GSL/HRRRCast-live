@@ -56,13 +56,6 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         "endpoint": "https://www.ndbc.noaa.gov/data/realtime2",
         "bbox": [20.0, -130.0, 55.0, -60.0],
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
-        "channel_indices": {
-            "T2M": 123,
-            "D2M": 128,
-            "UGRD10M": 124,
-            "VGRD10M": 125,
-            "MSLMA": 121,
-        },
         "error_stddevs": {
             "T2M": 1.0,
             "D2M": 1.5,

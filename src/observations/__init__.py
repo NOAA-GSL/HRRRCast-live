@@ -1,5 +1,13 @@
 """Observation retrieval and preparation contracts."""
 
+from .channels import (
+    PRESSURE_LEVELS_HPA,
+    PRESSURE_VARIABLES,
+    SURFACE_VARIABLES,
+    pressure_channel,
+    surface_channel,
+    surface_channel_indices,
+)
 from .config import (
     DEFAULT_OBSERVATION_CONFIG,
     AssimilationWindowConfig,
@@ -31,9 +39,15 @@ __all__ = [
     "ObservationPipelineConfig",
     "ObservationSourceConfig",
     "PointObservationSet",
+    "PRESSURE_LEVELS_HPA",
+    "PRESSURE_VARIABLES",
+    "SURFACE_VARIABLES",
     "lat_lon_to_hrrr_fractional_coordinates",
     "load_hrrr_grid",
     "make_xesmf_regridder",
     "match_longitude_convention",
+    "pressure_channel",
     "regrid_masked",
+    "surface_channel",
+    "surface_channel_indices",
 ]

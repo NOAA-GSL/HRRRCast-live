@@ -20,6 +20,13 @@ import xarray as xr
 
 from transform import inverse_log_transform_array, inverse_neg_log_transform_array
 
+from .channels import (
+    PRESSURE_LEVELS_HPA,
+    PRESSURE_VARIABLES,
+    SURFACE_VARIABLES,
+    pressure_channel,
+    surface_channel,
+)
 from .schema import DenseObservationSet, ObservationKind, PointObservationSet, as_utc
 
 
@@ -29,14 +36,9 @@ DEFAULT_NORMALIZATION_FILE = (
     Path(__file__).resolve().parents[2] / "net-diffusion" / "normalize-stats.nc"
 )
 
-PL_VARS = ("UGRD", "VGRD", "VVEL", "TMP", "HGT", "SPFH")
-SFC_VARS = (
-    "PRES", "MSLMA", "REFC", "T2M", "UGRD10M", "VGRD10M",
-    "UGRD80M", "VGRD80M", "D2M", "TCDC", "LCDC", "MCDC",
-    "HCDC", "VIS", "APCP", "HGTCC", "CAPE", "CIN",
-)
-LEVELS = (200, 300, 350, 400, 450, 500, 550, 600, 650, 700,
-          750, 800, 825, 850, 875, 900, 925, 950, 975, 1000)
+PL_VARS = PRESSURE_VARIABLES
+SFC_VARS = SURFACE_VARIABLES
+LEVELS = PRESSURE_LEVELS_HPA
 _POINT_MARKERS = ("o", "s", "^", "D", "P", "X", "v", "<", ">")
 
 
@@ -54,12 +56,11 @@ def _archive_kind(path: Path) -> ObservationKind:
 def _channel_for_variable(var_name: str, level: int | float | None) -> int | None:
     if level is not None and var_name in PL_VARS:
         try:
-            level_index = LEVELS.index(int(level))
+            return pressure_channel(var_name, level)
         except ValueError:
             return None
-        return PL_VARS.index(var_name) * len(LEVELS) + level_index
     if level is None and var_name in SFC_VARS:
-        return len(PL_VARS) * len(LEVELS) + SFC_VARS.index(var_name)
+        return surface_channel(var_name)
     return None
 
 

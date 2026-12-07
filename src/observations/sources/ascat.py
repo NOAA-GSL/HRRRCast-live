@@ -23,6 +23,7 @@ from urllib.request import Request, urlopen
 import numpy as np
 import xarray as xr
 
+from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc, parse_datetime
@@ -320,10 +321,10 @@ def prepare_ascat_observations(
     variables = tuple(str(value) for value in config.options.get("variables", ()))
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported ASCAT variables: {variables}.")
-    channel_indices = config.options.get("channel_indices", {})
+    channel_indices = surface_channel_indices(variables)
     errors = config.options.get("error_stddevs", {})
-    if not isinstance(channel_indices, Mapping) or not isinstance(errors, Mapping):
-        raise ValueError("ASCAT channel_indices and error_stddevs must be objects.")
+    if not isinstance(errors, Mapping):
+        raise ValueError("ASCAT error_stddevs must be an object.")
     if config.options.get("direction_convention") != "oceanographic_to_degrees_true":
         raise ValueError("ASCAT direction_convention must explicitly be 'oceanographic_to_degrees_true'.")
     quality_reject_mask = int(config.options.get("quality_reject_mask", 7856832))

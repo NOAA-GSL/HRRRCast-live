@@ -228,7 +228,7 @@ The AWC Data API retains only the previous 30 days. When an uncached analysis fa
 7. Converts configured physical-space observation-error standard deviations to normalized-space variances. Visibility error is propagated through the logarithmic transform with a first-order approximation.
 8. Writes station IDs, per-channel observation/receipt times, fractional grid coordinates, and API provenance in canonical metadata.
 
-The default channel mapping matches the current six-pressure-variable, 20-level model layout. If model channel ordering changes, update `options.channel_indices` and `options.surface_level` in the observation configuration.
+Surface channel indices are derived from each configured variable name using the canonical model layout in `observations/channels.py`; observation-source configuration does not duplicate or override that mapping. `options.surface_level` controls the vertical coordinate assigned to surface observations.
 
 ## NOAA MADIS radiosonde processing
 

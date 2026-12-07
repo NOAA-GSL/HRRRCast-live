@@ -32,7 +32,6 @@ def config() -> ObservationSourceConfig:
             "short_names": ["ASCATB-L2-25km", "ASCATC-L2-25km"],
             "bounding_box": [-130, 20, -60, 55], "token_env": "EARTHDATA_TOKEN",
             "variables": ["UGRD10M", "VGRD10M"],
-            "channel_indices": {"UGRD10M": 124, "VGRD10M": 125},
             "direction_convention": "oceanographic_to_degrees_true",
             "quality_reject_mask": 7856832, "quality_required": True,
             "error_stddevs": {"UGRD10M": 2.5, "VGRD10M": 2.5},

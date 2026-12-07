@@ -22,7 +22,6 @@ def config() -> ObservationSourceConfig:
         source_id="madis_maritime", source_type="madis_maritime", representation=ObservationKind.POINT,
         assimilation_window=AssimilationWindowConfig(75, 0),
         options={"dataset_path": "point/maritime/netcdf", "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
-                 "channel_indices": {"MSLMA": 121, "T2M": 123, "UGRD10M": 124, "VGRD10M": 125, "D2M": 128},
                  "error_stddevs": {"MSLMA": 150, "T2M": 1.2, "D2M": 1.8, "UGRD10M": 2.5, "VGRD10M": 2.5},
                  "surface_level": 20, "download_attempts": 1, "download_retry_seconds": 0},
     )

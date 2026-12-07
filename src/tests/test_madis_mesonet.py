@@ -30,13 +30,6 @@ ANALYSIS_TIME = datetime(2024, 5, 6, 23, 30, tzinfo=UTC)
 def _config(**option_updates: object) -> ObservationSourceConfig:
     options: dict[str, object] = {
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
-        "channel_indices": {
-            "T2M": 123,
-            "D2M": 128,
-            "UGRD10M": 124,
-            "VGRD10M": 125,
-            "MSLMA": 121,
-        },
         "error_stddevs": {
             "T2M": 1.0,
             "D2M": 1.5,
@@ -231,7 +224,6 @@ class MadisMesonetTest(unittest.TestCase):
     def test_column_pwv_cannot_be_configured_as_spfh(self) -> None:
         config = _config(
             variables=["SPFH"],
-            channel_indices={"SPFH": 126},
             error_stddevs={"SPFH": 0.001},
         )
         with tempfile.TemporaryDirectory() as directory_name:
