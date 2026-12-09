@@ -82,6 +82,18 @@ def pressure_channel(variable: str, level_hpa: int | float) -> int:
     return variable_index * len(PRESSURE_LEVELS_HPA) + level_index
 
 
+def pressure_channel_components(channel: int) -> tuple[str, int]:
+    """Return the pressure variable and canonical level index for a channel."""
+    if isinstance(channel, bool) or int(channel) != channel:
+        raise ValueError(f"Invalid model pressure channel {channel!r}.")
+    channel = int(channel)
+    pressure_channel_count = len(PRESSURE_VARIABLES) * len(PRESSURE_LEVELS_HPA)
+    if not 0 <= channel < pressure_channel_count:
+        raise ValueError(f"Invalid model pressure channel {channel!r}.")
+    variable_index, level_index = divmod(channel, len(PRESSURE_LEVELS_HPA))
+    return PRESSURE_VARIABLES[variable_index], level_index
+
+
 def pressure_level_height_pairs(
     values: Mapping[str, Any],
 ) -> tuple[tuple[int, float], ...]:

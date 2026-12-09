@@ -23,6 +23,7 @@ from observations import (
     ObservationKind,
     PointObservationSet,
     pressure_channel,
+    pressure_channel_components,
     regrid_masked,
     surface_channel,
     surface_channel_indices,
@@ -68,6 +69,14 @@ class ObservationChannelLayoutTest(unittest.TestCase):
     def test_pressure_channels_are_derived_from_name_and_level(self) -> None:
         self.assertEqual(pressure_channel("UGRD", 200), 0)
         self.assertEqual(pressure_channel("SPFH", 1000), 119)
+
+    def test_pressure_channel_components_round_trip(self) -> None:
+        channel = pressure_channel("TMP", 700)
+        variable, level_index = pressure_channel_components(channel)
+        self.assertEqual(variable, "TMP")
+        self.assertEqual(level_index, 9)
+        with self.assertRaises(ValueError):
+            pressure_channel_components(-1)
 
     def test_unknown_variables_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "Unknown model surface variable"):

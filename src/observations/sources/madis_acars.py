@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
-import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import gzip
 import logging
 import math
-import os
 from pathlib import Path
-import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 import warnings
 
 import numpy as np
 import xarray as xr
 
-from ..channels import PRESSURE_LEVELS_HPA, PRESSURE_VARIABLES, pressure_channel
+from ..channels import (
+    PRESSURE_LEVELS_HPA,
+    pressure_channel,
+    pressure_channel_components,
+)
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import (
@@ -28,6 +26,16 @@ from ..schema import (
     PointObservationSet,
     as_utc,
     format_utc,
+)
+from ._point_common import (
+    normalized_point_arrays,
+    pressure_normalization_stats,
+    resolve_error_stddevs,
+)
+from ._madis_archive import (
+    download_hourly_archive,
+    explicit_archive_file,
+    find_local_hourly_archive,
 )
 
 
@@ -76,75 +84,6 @@ def _validate_source(config: ObservationSourceConfig, operation: str) -> None:
         raise ValueError("MADIS ACARS observations must use the point representation.")
 
 
-def _hours_in_window(
-    analysis_time: datetime, config: ObservationSourceConfig
-) -> tuple[datetime, ...]:
-    analysis = as_utc(analysis_time)
-    start = analysis - timedelta(minutes=config.assimilation_window.before_minutes)
-    end = analysis + timedelta(minutes=config.assimilation_window.after_minutes)
-    cursor = start.replace(minute=0, second=0, microsecond=0)
-    hours: list[datetime] = []
-    while cursor <= end:
-        hours.append(cursor)
-        cursor += timedelta(hours=1)
-    return tuple(hours)
-
-
-def _request_url(hour: datetime, config: ObservationSourceConfig) -> str:
-    endpoint = str(config.options.get("endpoint", _DEFAULT_ENDPOINT)).rstrip("/")
-    archive_root = str(
-        config.options.get("archive_root", _DEFAULT_ARCHIVE_ROOT)
-    ).strip("/")
-    dataset_path = str(
-        config.options.get("dataset_path", _DEFAULT_DATASET_PATH)
-    ).strip("/")
-    if not endpoint or not archive_root or not dataset_path:
-        raise ValueError("MADIS endpoint, archive_root, and dataset_path must not be empty.")
-    return (
-        f"{endpoint}/{archive_root}/{hour:%Y/%m/%d}/{dataset_path}/"
-        f"{hour:%Y%m%d_%H00}.gz"
-    )
-
-
-def _default_http_get(
-    url: str,
-    timeout_seconds: float,
-    user_agent: str,
-    username: str | None,
-    password: str | None,
-) -> bytes:
-    headers = {
-        "Accept": "application/gzip,application/octet-stream",
-        "User-Agent": user_agent,
-    }
-    if username:
-        token = base64.b64encode(f"{username}:{password or ''}".encode()).decode()
-        headers["Authorization"] = f"Basic {token}"
-    request = Request(url, headers=headers)
-    try:
-        with urlopen(request, timeout=timeout_seconds) as response:
-            status = int(getattr(response, "status", response.getcode()))
-            if status != 200:
-                raise OSError(f"MADIS returned HTTP {status} for {url}.")
-            return response.read()
-    except HTTPError as exc:
-        if 400 <= exc.code < 500 and exc.code not in (404, 408, 429):
-            raise MadisAcarsRequestError(
-                f"MADIS returned permanent HTTP {exc.code} for {url}."
-            ) from exc
-        raise
-
-
-def _decode_netcdf_payload(payload: bytes, url: str) -> bytes:
-    try:
-        decoded = gzip.decompress(payload)
-    except (EOFError, OSError) as exc:
-        raise ValueError(f"MADIS payload from {url} is not valid gzip data.") from exc
-    if not decoded.startswith((b"CDF", b"\x89HDF")):
-        raise ValueError(f"MADIS payload from {url} is not NetCDF.")
-    return decoded
-
-
 def download_madis_acars(
     analysis_time: datetime,
     output_directory: str | Path,
@@ -155,79 +94,23 @@ def download_madis_acars(
 ) -> MadisAcarsAsset:
     """Download and atomically cache all hourly ACARS files in the window."""
     _validate_source(config, "retrieval")
-    attempts = int(config.options.get("download_attempts", 3))
-    retry_seconds = float(config.options.get("download_retry_seconds", 5.0))
-    timeout_seconds = float(config.options.get("request_timeout_seconds", 60.0))
-    if attempts < 1 or retry_seconds < 0.0 or timeout_seconds <= 0.0:
-        raise ValueError("Invalid MADIS ACARS retry or timeout settings.")
-    user_agent = str(
-        config.options.get("user_agent", "HRRRCast/1.0 (MADIS ACARS ingestion)")
-    ).strip()
-    if not user_agent:
-        raise ValueError("MADIS ACARS user_agent must not be empty.")
-    username = os.environ.get(str(config.options.get("username_env", "MADIS_USERNAME")))
-    password = os.environ.get(str(config.options.get("password_env", "MADIS_PASSWORD")))
-    transport = http_get or _default_http_get
-
-    directory = Path(output_directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    paths: list[Path] = []
-    urls: list[str] = []
-    downloaded_any = False
-    for hour in _hours_in_window(analysis_time, config):
-        url = _request_url(hour, config)
-        path = directory / f"madis_acars_{hour:%Y%m%dT%H0000Z}.nc"
-        if path.is_file() and path.stat().st_size > 0:
-            paths.append(path)
-            urls.append(url)
-            continue
-
-        temporary_path = path.with_suffix(path.suffix + ".part")
-        unavailable = False
-        for attempt in range(1, attempts + 1):
-            try:
-                payload = transport(url, timeout_seconds, user_agent, username, password)
-                decoded = _decode_netcdf_payload(payload, url)
-                temporary_path.write_bytes(decoded)
-                os.replace(temporary_path, path)
-                paths.append(path)
-                urls.append(url)
-                downloaded_any = True
-                break
-            except HTTPError as exc:
-                temporary_path.unlink(missing_ok=True)
-                if exc.code == 404:
-                    unavailable = True
-                    break
-                if 400 <= exc.code < 500 and exc.code not in (408, 429):
-                    raise MadisAcarsRequestError(
-                        f"MADIS returned permanent HTTP {exc.code} for {url}."
-                    ) from exc
-                if attempt == attempts:
-                    raise RuntimeError(f"Failed to download MADIS ACARS data from {url}.") from exc
-            except MadisAcarsRequestError:
-                temporary_path.unlink(missing_ok=True)
-                raise
-            except (URLError, OSError, ValueError) as exc:
-                temporary_path.unlink(missing_ok=True)
-                if attempt == attempts:
-                    raise RuntimeError(f"Failed to download MADIS ACARS data from {url}.") from exc
-            if attempt < attempts:
-                time.sleep(retry_seconds)
-        if unavailable:
-            LOGGER.info("No MADIS ACARS archive was published for %s.", hour.isoformat())
-
-    if not paths:
-        raise MadisAcarsAvailabilityError(
-            "No MADIS ACARS files were available inside the assimilation window."
-        )
-    if downloaded_any:
-        retrieved_at = as_utc((now or (lambda: datetime.now(timezone.utc)))())
-    else:
-        retrieved_at = datetime.fromtimestamp(
-            max(path.stat().st_mtime for path in paths), tz=timezone.utc
-        )
-    return MadisAcarsAsset(tuple(paths), tuple(urls), retrieved_at)
+    result = download_hourly_archive(
+        analysis_time,
+        output_directory,
+        config,
+        file_prefix="madis_acars",
+        label="MADIS ACARS data",
+        default_endpoint=_DEFAULT_ENDPOINT,
+        default_archive_root=_DEFAULT_ARCHIVE_ROOT,
+        default_dataset_path=_DEFAULT_DATASET_PATH,
+        default_user_agent="HRRRCast/1.0 (MADIS ACARS ingestion)",
+        request_error=MadisAcarsRequestError,
+        availability_error=MadisAcarsAvailabilityError,
+        http_get=http_get,
+        now=now,
+        logger=LOGGER,
+    )
+    return MadisAcarsAsset(result.paths, result.request_urls, result.retrieved_at)
 
 
 def find_local_madis_acars(
@@ -237,32 +120,23 @@ def find_local_madis_acars(
 ) -> MadisAcarsAsset:
     """Find non-empty cached MADIS ACARS files intersecting the window."""
     _validate_source(config, "discovery")
-    paths: list[Path] = []
-    urls: list[str] = []
-    directory = Path(directory)
-    for hour in _hours_in_window(analysis_time, config):
-        path = directory / f"madis_acars_{hour:%Y%m%dT%H0000Z}.nc"
-        if path.is_file() and path.stat().st_size > 0:
-            paths.append(path)
-            urls.append(_request_url(hour, config))
-    if not paths:
-        raise FileNotFoundError(f"No cached MADIS ACARS files found in {directory}.")
-    retrieved_at = datetime.fromtimestamp(
-        max(path.stat().st_mtime for path in paths), tz=timezone.utc
+    result = find_local_hourly_archive(
+        directory,
+        analysis_time,
+        config,
+        file_prefix="madis_acars",
+        label="MADIS ACARS",
+        default_endpoint=_DEFAULT_ENDPOINT,
+        default_archive_root=_DEFAULT_ARCHIVE_ROOT,
+        default_dataset_path=_DEFAULT_DATASET_PATH,
     )
-    return MadisAcarsAsset(tuple(paths), tuple(urls), retrieved_at)
+    return MadisAcarsAsset(result.paths, result.request_urls, result.retrieved_at)
 
 
 def madis_acars_asset_from_path(path: str | Path) -> MadisAcarsAsset:
     """Construct an asset from one explicit MADIS ACARS NetCDF file."""
-    path = Path(path)
-    if not path.is_file() or path.stat().st_size == 0:
-        raise FileNotFoundError(f"MADIS ACARS NetCDF does not exist or is empty: {path}.")
-    return MadisAcarsAsset(
-        (path,),
-        (path.resolve().as_uri(),),
-        datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc),
-    )
+    result = explicit_archive_file(path, label="MADIS ACARS NetCDF")
+    return MadisAcarsAsset(result.paths, result.request_urls, result.retrieved_at)
 
 
 def _decode_strings(values: Any) -> np.ndarray:
@@ -362,23 +236,7 @@ def _nearest_level_index(
 def _normalization_stats(
     dataset: xr.Dataset, variable_name: str, level_index: int
 ) -> tuple[float, float]:
-    if variable_name not in dataset:
-        raise KeyError(f"Normalization variable {variable_name!r} is missing.")
-    values = np.asarray(dataset[variable_name].values, dtype=np.float64)
-    if values.ndim == 1:
-        stats = values
-    elif values.ndim >= 2:
-        if level_index >= values.shape[1]:
-            raise IndexError(
-                f"Normalization variable {variable_name!r} has no level index {level_index}."
-            )
-        stats = values[:, level_index]
-    else:
-        raise ValueError(f"Normalization variable {variable_name!r} has invalid shape.")
-    mean, standard_deviation = float(stats[0]), float(stats[1])
-    if not np.isfinite(mean) or not np.isfinite(standard_deviation) or standard_deviation <= 0:
-        raise ValueError(f"Invalid normalization statistics for {variable_name!r}.")
-    return mean, standard_deviation
+    return pressure_normalization_stats(dataset, variable_name, level_index)
 
 
 def _read_reports(
@@ -565,9 +423,9 @@ def prepare_madis_acars_observations(
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported MADIS ACARS variables: {variables}.")
 
-    error_stddevs = config.options.get("error_stddevs", {})
-    if not isinstance(error_stddevs, Mapping):
-        raise ValueError("MADIS ACARS error_stddevs must be an object.")
+    error_stddevs = resolve_error_stddevs(
+        config.options, variables, label="MADIS ACARS", default=1.0
+    )
 
     log_tolerance_raw = config.options.get("maximum_log_pressure_distance", 0.06)
     hpa_tolerance_raw = config.options.get("maximum_pressure_difference_hpa", 35.0)
@@ -645,18 +503,16 @@ def prepare_madis_acars_observations(
                 )
 
         for channel, values_list in physical_values.items():
-            variable_index, level_index = divmod(channel, len(PRESSURE_LEVELS_HPA))
-            variable = PRESSURE_VARIABLES[variable_index]
+            variable, level_index = pressure_channel_components(channel)
             mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
             values = np.asarray(values_list, dtype=np.float32)
-            normalized_values[channel] = ((values - mean) / standard_deviation)[None, :].astype(
-                np.float32
-            )
-            error = float(error_stddevs.get(variable, 1.0))
-            if not np.isfinite(error) or error <= 0:
-                raise ValueError(f"Invalid error standard deviation for {variable}.")
-            normalized_variances[channel] = np.full(
-                (1, values.size), (error / standard_deviation) ** 2, dtype=np.float32
+            normalized_values[channel], normalized_variances[channel] = (
+                normalized_point_arrays(
+                    values,
+                    mean,
+                    standard_deviation,
+                    error_stddevs[variable],
+                )
             )
 
     if not physical_values:

@@ -1,17 +1,25 @@
 """Tests for MADIS maritime ship and buoy observations."""
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import gzip
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.error import HTTPError
 
 import numpy as np
 import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
 from observations.schema import ObservationKind
-from observations.sources.madis_maritime import MadisMaritimeAsset, download_madis_maritime, prepare_madis_maritime_observations
+from observations.sources.madis_maritime import (
+    MadisMaritimeAsset,
+    MadisMaritimeRequestError,
+    _normalization,
+    download_madis_maritime,
+    prepare_madis_maritime_observations,
+)
 
 UTC = timezone.utc
 ANALYSIS = datetime(2024, 5, 6, 23, 30, tzinfo=UTC)
@@ -65,6 +73,70 @@ class MadisMaritimeTest(unittest.TestCase):
             np.testing.assert_allclose(observations.values[123], [[145.0]])
             self.assertEqual(observations.metadata.attributes["platform_types"], [1])
             self.assertTrue(output.is_file())
+
+    def test_permanent_http_error_is_not_retried(self) -> None:
+        attempts = 0
+
+        def get(url, *args):
+            nonlocal attempts
+            attempts += 1
+            raise HTTPError(url, 403, "Forbidden", None, None)
+
+        source_config = replace(
+            config(),
+            options={
+                **config().options,
+                "download_attempts": 3,
+            },
+        )
+        with tempfile.TemporaryDirectory() as name:
+            with self.assertRaises(MadisMaritimeRequestError):
+                download_madis_maritime(
+                    ANALYSIS, name, source_config, http_get=get
+                )
+        self.assertEqual(attempts, 1)
+
+    def test_surface_normalization_reduces_spatial_dimensions(self) -> None:
+        statistics = xr.Dataset(
+            {
+                "T2M": (
+                    ("stat", "y", "x"),
+                    np.asarray(
+                        [
+                            [[2.0, 4.0], [6.0, 8.0]],
+                            [[1.0, 3.0], [5.0, 7.0]],
+                        ]
+                    ),
+                )
+            }
+        )
+        self.assertEqual(_normalization(statistics, "T2M"), (5.0, 4.0))
+
+    def test_nonpositive_error_stddev_is_rejected(self) -> None:
+        source_config = config()
+        source_config = replace(
+            source_config,
+            options={
+                **source_config.options,
+                "error_stddevs": {
+                    **source_config.options["error_stddevs"],
+                    "T2M": 0.0,
+                },
+            },
+        )
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            raw = directory / "raw.nc"
+            write_raw(raw)
+            with self.assertRaisesRegex(ValueError, "finite and positive"):
+                prepare_madis_maritime_observations(
+                    MadisMaritimeAsset((raw,), ("test",), ANALYSIS),
+                    ANALYSIS,
+                    directory / "unused-grid.npz",
+                    directory / "unused-normalization.nc",
+                    directory / "obs.npz",
+                    source_config,
+                )
 
 
 if __name__ == "__main__": unittest.main()

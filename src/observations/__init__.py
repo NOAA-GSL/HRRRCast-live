@@ -5,6 +5,7 @@ from .channels import (
     PRESSURE_VARIABLES,
     SURFACE_VARIABLES,
     pressure_channel,
+    pressure_channel_components,
     surface_channel,
     surface_channel_indices,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "make_xesmf_regridder",
     "match_longitude_convention",
     "pressure_channel",
+    "pressure_channel_components",
     "regrid_masked",
     "surface_channel",
     "surface_channel_indices",

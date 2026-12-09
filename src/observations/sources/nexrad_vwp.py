@@ -34,8 +34,8 @@ import xarray as xr
 
 from ..channels import (
     PRESSURE_LEVELS_HPA,
-    PRESSURE_VARIABLES,
     pressure_channel,
+    pressure_channel_components,
     pressure_level_height_pairs,
 )
 from ..config import ObservationSourceConfig
@@ -47,6 +47,11 @@ from ..schema import (
     as_utc,
     format_utc,
     parse_datetime,
+)
+from ._point_common import (
+    normalized_point_arrays,
+    pressure_normalization_stats,
+    resolve_error_stddevs,
 )
 
 
@@ -933,23 +938,7 @@ def _decode_vwp(path: Path) -> _DecodedVwp:
 def _normalization_stats(
     dataset: xr.Dataset, variable_name: str, level_index: int
 ) -> tuple[float, float]:
-    if variable_name not in dataset:
-        raise KeyError(f"Normalization variable {variable_name!r} is missing.")
-    values = np.asarray(dataset[variable_name].values, dtype=np.float64)
-    if values.ndim == 1:
-        stats = values
-    elif values.ndim >= 2:
-        if level_index >= values.shape[1]:
-            raise IndexError(
-                f"Normalization variable {variable_name!r} has no level index {level_index}."
-            )
-        stats = values[:, level_index]
-    else:
-        raise ValueError(f"Normalization variable {variable_name!r} has invalid shape.")
-    mean, standard_deviation = float(stats[0]), float(stats[1])
-    if not np.isfinite(mean) or not np.isfinite(standard_deviation) or standard_deviation <= 0:
-        raise ValueError(f"Invalid normalization statistics for {variable_name!r}.")
-    return mean, standard_deviation
+    return pressure_normalization_stats(dataset, variable_name, level_index)
 
 
 def prepare_nexrad_vwp_observations(
@@ -989,9 +978,9 @@ def prepare_nexrad_vwp_observations(
     maximum_rms = float(config.options.get("maximum_rms_knots", 8.0))
     if maximum_height_difference <= 0.0 or maximum_rms <= 0.0:
         raise ValueError("NEXRAD VWP height tolerance and RMS threshold must be positive.")
-    error_stddevs = config.options.get("error_stddevs", {})
-    if not isinstance(error_stddevs, Mapping):
-        raise ValueError("NEXRAD VWP error_stddevs must be an object.")
+    error_stddevs = resolve_error_stddevs(
+        config.options, variables, label="NEXRAD VWP", default=3.0
+    )
 
     analysis = as_utc(analysis_time)
     window_start = analysis - timedelta(minutes=config.assimilation_window.before_minutes)
@@ -1055,9 +1044,7 @@ def prepare_nexrad_vwp_observations(
                     ]
                 )
                 physical_values.setdefault(channel, []).append(float(value))
-                base_error = float(error_stddevs.get(variable, 3.0))
-                if not np.isfinite(base_error) or base_error <= 0.0:
-                    raise ValueError(f"Invalid error standard deviation for {variable}.")
+                base_error = error_stddevs[variable]
                 rms_mps = level.rms_knots * _KNOTS_TO_METERS_PER_SECOND
                 physical_errors.setdefault(channel, []).append(
                     float(np.hypot(base_error, rms_mps)) if include_rms else base_error
@@ -1073,13 +1060,15 @@ def prepare_nexrad_vwp_observations(
     normalized_variances: dict[int, np.ndarray] = {}
     with xr.open_dataset(normalization_path) as normalization:
         for channel, values_list in physical_values.items():
-            variable_index, level_index = divmod(channel, len(PRESSURE_LEVELS_HPA))
-            variable = PRESSURE_VARIABLES[variable_index]
+            variable, level_index = pressure_channel_components(channel)
             mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
             values = np.asarray(values_list, dtype=np.float32)
             errors = np.asarray(physical_errors[channel], dtype=np.float32)
-            normalized_values[channel] = ((values - mean) / standard_deviation)[None, :]
-            normalized_variances[channel] = ((errors / standard_deviation) ** 2)[None, :]
+            normalized_values[channel], normalized_variances[channel] = (
+                normalized_point_arrays(
+                    values, mean, standard_deviation, errors
+                )
+            )
 
     metadata = ObservationMetadata(
         source_id=config.source_id,

@@ -10,18 +10,12 @@ and is never interpreted as pressure-level specific humidity.
 
 from __future__ import annotations
 
-import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import gzip
 import logging
 import math
-import os
 from pathlib import Path
-import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 import warnings
 
 import numpy as np
@@ -36,6 +30,11 @@ from ..schema import (
     PointObservationSet,
     as_utc,
     format_utc,
+)
+from ._madis_archive import (
+    download_hourly_archive,
+    explicit_archive_file,
+    find_local_hourly_archive,
 )
 
 
@@ -100,75 +99,6 @@ def _validate_source(config: ObservationSourceConfig, operation: str) -> None:
         raise ValueError("MADIS mesonet observations must use the point representation.")
 
 
-def _hours_in_window(
-    analysis_time: datetime, config: ObservationSourceConfig
-) -> tuple[datetime, ...]:
-    analysis = as_utc(analysis_time)
-    start = analysis - timedelta(minutes=config.assimilation_window.before_minutes)
-    end = analysis + timedelta(minutes=config.assimilation_window.after_minutes)
-    cursor = start.replace(minute=0, second=0, microsecond=0)
-    hours: list[datetime] = []
-    while cursor <= end:
-        hours.append(cursor)
-        cursor += timedelta(hours=1)
-    return tuple(hours)
-
-
-def _request_url(hour: datetime, config: ObservationSourceConfig) -> str:
-    endpoint = str(config.options.get("endpoint", _DEFAULT_ENDPOINT)).rstrip("/")
-    archive_root = str(
-        config.options.get("archive_root", _DEFAULT_ARCHIVE_ROOT)
-    ).strip("/")
-    dataset_path = str(
-        config.options.get("dataset_path", _DEFAULT_DATASET_PATH)
-    ).strip("/")
-    if not endpoint or not archive_root or not dataset_path:
-        raise ValueError("MADIS endpoint, archive_root, and dataset_path must not be empty.")
-    return (
-        f"{endpoint}/{archive_root}/{hour:%Y/%m/%d}/{dataset_path}/"
-        f"{hour:%Y%m%d_%H00}.gz"
-    )
-
-
-def _default_http_get(
-    url: str,
-    timeout_seconds: float,
-    user_agent: str,
-    username: str | None,
-    password: str | None,
-) -> bytes:
-    headers = {
-        "Accept": "application/gzip,application/octet-stream",
-        "User-Agent": user_agent,
-    }
-    if username:
-        token = base64.b64encode(f"{username}:{password or ''}".encode()).decode()
-        headers["Authorization"] = f"Basic {token}"
-    request = Request(url, headers=headers)
-    try:
-        with urlopen(request, timeout=timeout_seconds) as response:
-            status = int(getattr(response, "status", response.getcode()))
-            if status != 200:
-                raise OSError(f"MADIS returned HTTP {status} for {url}.")
-            return response.read()
-    except HTTPError as exc:
-        if 400 <= exc.code < 500 and exc.code not in (404, 408, 429):
-            raise MadisMesonetRequestError(
-                f"MADIS returned permanent HTTP {exc.code} for {url}."
-            ) from exc
-        raise
-
-
-def _decode_netcdf_payload(payload: bytes, url: str) -> bytes:
-    try:
-        decoded = gzip.decompress(payload)
-    except (EOFError, OSError) as exc:
-        raise ValueError(f"MADIS payload from {url} is not valid gzip data.") from exc
-    if not decoded.startswith((b"CDF", b"\x89HDF")):
-        raise ValueError(f"MADIS payload from {url} is not NetCDF.")
-    return decoded
-
-
 def download_madis_mesonet(
     analysis_time: datetime,
     output_directory: str | Path,
@@ -179,85 +109,23 @@ def download_madis_mesonet(
 ) -> MadisMesonetAsset:
     """Download and atomically cache all hourly files intersecting the window."""
     _validate_source(config, "retrieval")
-    attempts = int(config.options.get("download_attempts", 3))
-    retry_seconds = float(config.options.get("download_retry_seconds", 5.0))
-    timeout_seconds = float(config.options.get("request_timeout_seconds", 60.0))
-    if attempts < 1 or retry_seconds < 0.0 or timeout_seconds <= 0.0:
-        raise ValueError("Invalid MADIS mesonet retry or timeout settings.")
-    user_agent = str(
-        config.options.get(
-            "user_agent", "HRRRCast/1.0 (MADIS integrated mesonet ingestion)"
-        )
-    ).strip()
-    if not user_agent:
-        raise ValueError("MADIS mesonet user_agent must not be empty.")
-    username = os.environ.get(str(config.options.get("username_env", "MADIS_USERNAME")))
-    password = os.environ.get(str(config.options.get("password_env", "MADIS_PASSWORD")))
-    transport = http_get or _default_http_get
-
-    directory = Path(output_directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    paths: list[Path] = []
-    urls: list[str] = []
-    downloaded_any = False
-    for hour in _hours_in_window(analysis_time, config):
-        url = _request_url(hour, config)
-        path = directory / f"madis_mesonet_{hour:%Y%m%dT%H0000Z}.nc"
-        if path.is_file() and path.stat().st_size > 0:
-            paths.append(path)
-            urls.append(url)
-            continue
-
-        temporary_path = path.with_suffix(path.suffix + ".part")
-        unavailable = False
-        for attempt in range(1, attempts + 1):
-            try:
-                payload = transport(url, timeout_seconds, user_agent, username, password)
-                decoded = _decode_netcdf_payload(payload, url)
-                temporary_path.write_bytes(decoded)
-                os.replace(temporary_path, path)
-                paths.append(path)
-                urls.append(url)
-                downloaded_any = True
-                break
-            except HTTPError as exc:
-                temporary_path.unlink(missing_ok=True)
-                if exc.code == 404:
-                    unavailable = True
-                    break
-                if 400 <= exc.code < 500 and exc.code not in (408, 429):
-                    raise MadisMesonetRequestError(
-                        f"MADIS returned permanent HTTP {exc.code} for {url}."
-                    ) from exc
-                if attempt == attempts:
-                    raise RuntimeError(
-                        f"Failed to download MADIS mesonet data from {url}."
-                    ) from exc
-            except MadisMesonetRequestError:
-                temporary_path.unlink(missing_ok=True)
-                raise
-            except (URLError, OSError, ValueError) as exc:
-                temporary_path.unlink(missing_ok=True)
-                if attempt == attempts:
-                    raise RuntimeError(
-                        f"Failed to download MADIS mesonet data from {url}."
-                    ) from exc
-            if attempt < attempts:
-                time.sleep(retry_seconds)
-        if unavailable:
-            LOGGER.info("No MADIS mesonet archive was published for %s.", hour.isoformat())
-
-    if not paths:
-        raise MadisMesonetAvailabilityError(
-            "No MADIS integrated mesonet files were available inside the assimilation window."
-        )
-    if downloaded_any:
-        retrieved_at = as_utc((now or (lambda: datetime.now(timezone.utc)))())
-    else:
-        retrieved_at = datetime.fromtimestamp(
-            max(path.stat().st_mtime for path in paths), tz=timezone.utc
-        )
-    return MadisMesonetAsset(tuple(paths), tuple(urls), retrieved_at)
+    result = download_hourly_archive(
+        analysis_time,
+        output_directory,
+        config,
+        file_prefix="madis_mesonet",
+        label="MADIS mesonet data",
+        default_endpoint=_DEFAULT_ENDPOINT,
+        default_archive_root=_DEFAULT_ARCHIVE_ROOT,
+        default_dataset_path=_DEFAULT_DATASET_PATH,
+        default_user_agent="HRRRCast/1.0 (MADIS integrated mesonet ingestion)",
+        request_error=MadisMesonetRequestError,
+        availability_error=MadisMesonetAvailabilityError,
+        http_get=http_get,
+        now=now,
+        logger=LOGGER,
+    )
+    return MadisMesonetAsset(result.paths, result.request_urls, result.retrieved_at)
 
 
 def find_local_madis_mesonet(
@@ -267,32 +135,23 @@ def find_local_madis_mesonet(
 ) -> MadisMesonetAsset:
     """Find non-empty cached hourly files intersecting the configured window."""
     _validate_source(config, "discovery")
-    paths: list[Path] = []
-    urls: list[str] = []
-    directory = Path(directory)
-    for hour in _hours_in_window(analysis_time, config):
-        path = directory / f"madis_mesonet_{hour:%Y%m%dT%H0000Z}.nc"
-        if path.is_file() and path.stat().st_size > 0:
-            paths.append(path)
-            urls.append(_request_url(hour, config))
-    if not paths:
-        raise FileNotFoundError(f"No cached MADIS mesonet files found in {directory}.")
-    retrieved_at = datetime.fromtimestamp(
-        max(path.stat().st_mtime for path in paths), tz=timezone.utc
+    result = find_local_hourly_archive(
+        directory,
+        analysis_time,
+        config,
+        file_prefix="madis_mesonet",
+        label="MADIS mesonet",
+        default_endpoint=_DEFAULT_ENDPOINT,
+        default_archive_root=_DEFAULT_ARCHIVE_ROOT,
+        default_dataset_path=_DEFAULT_DATASET_PATH,
     )
-    return MadisMesonetAsset(tuple(paths), tuple(urls), retrieved_at)
+    return MadisMesonetAsset(result.paths, result.request_urls, result.retrieved_at)
 
 
 def madis_mesonet_asset_from_path(path: str | Path) -> MadisMesonetAsset:
     """Construct an asset from one explicit MADIS mesonet NetCDF file."""
-    path = Path(path)
-    if not path.is_file() or path.stat().st_size == 0:
-        raise FileNotFoundError(f"MADIS mesonet NetCDF does not exist or is empty: {path}.")
-    return MadisMesonetAsset(
-        (path,),
-        (path.resolve().as_uri(),),
-        datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc),
-    )
+    result = explicit_archive_file(path, label="MADIS mesonet NetCDF")
+    return MadisMesonetAsset(result.paths, result.request_urls, result.retrieved_at)
 
 
 def _decode_strings(values: Any) -> np.ndarray:
