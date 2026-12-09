@@ -36,6 +36,7 @@ from ._madis_archive import (
     explicit_archive_file,
     find_local_hourly_archive,
 )
+from ._normalization import surface_normalization_stats
 
 
 LOGGER = logging.getLogger(__name__)
@@ -395,27 +396,6 @@ def _read_reports(
     return [selected[key] for key in sorted(selected)], provenance
 
 
-def _normalization_stats(dataset: xr.Dataset, variable_name: str) -> tuple[float, float]:
-    if variable_name not in dataset:
-        raise KeyError(
-            f"Normalization file does not contain MADIS mesonet variable {variable_name!r}."
-        )
-    statistics = np.asarray(dataset[variable_name].values, dtype=np.float64)
-    if statistics.ndim == 0 or statistics.shape[0] < 2:
-        raise ValueError(
-            f"Normalization statistics for {variable_name!r} must contain mean and std."
-        )
-    mean = float(np.nanmean(statistics[0]))
-    standard_deviation = float(np.nanmean(statistics[1]))
-    if not np.isfinite(mean):
-        raise ValueError(f"Normalization mean for {variable_name!r} must be finite.")
-    if not np.isfinite(standard_deviation) or standard_deviation <= 0.0:
-        raise ValueError(
-            f"Normalization std for {variable_name!r} must be finite and positive."
-        )
-    return mean, standard_deviation
-
-
 def _configured_variables(
     config: ObservationSourceConfig,
 ) -> tuple[tuple[str, ...], dict[str, int], dict[str, float]]:
@@ -495,7 +475,9 @@ def prepare_madis_mesonet_observations(
                 LOGGER.warning("No selected MADIS mesonet reports contain %s.", variable)
                 continue
             channel = channel_indices[variable]
-            mean, standard_deviation = _normalization_stats(normalization, variable)
+            mean, standard_deviation = surface_normalization_stats(
+                normalization, variable
+            )
             physical = np.asarray(
                 [reports[index]["values"][variable] for index in indices],
                 dtype=np.float32,

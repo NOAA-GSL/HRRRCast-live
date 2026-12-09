@@ -33,6 +33,7 @@ from ..grids import (
     regrid_masked,
 )
 from ..schema import DenseObservationSet, ObservationKind, ObservationMetadata
+from ._normalization import surface_normalization_stats
 from .goes import ObjectStore
 
 
@@ -384,27 +385,6 @@ def classify_reflectivity(
     return values, valid, echo
 
 
-def _normalization_stats(dataset, variable_name: str) -> tuple[float, float]:
-    if variable_name not in dataset:
-        raise KeyError(
-            f"Normalization file does not contain MRMS variable {variable_name!r}."
-        )
-    statistics = np.asarray(dataset[variable_name].values)
-    if statistics.ndim == 0 or statistics.shape[0] < 2:
-        raise ValueError(
-            f"Normalization statistics for {variable_name!r} must contain mean and std."
-        )
-    mean = float(np.nanmean(statistics[0]))
-    standard_deviation = float(np.nanmean(statistics[1]))
-    if not np.isfinite(mean):
-        raise ValueError(f"Normalization mean for {variable_name!r} must be finite.")
-    if not np.isfinite(standard_deviation) or standard_deviation <= 0.0:
-        raise ValueError(
-            f"Normalization std for {variable_name!r} must be finite and positive."
-        )
-    return mean, standard_deviation
-
-
 def prepare_mrms_observations(
     asset: MrmsAsset,
     analysis_time: datetime,
@@ -545,7 +525,7 @@ def prepare_mrms_observations(
 
     normalization_variable = str(options.get("normalization_variable", "REFC"))
     with xr.open_dataset(normalization_path) as normalization_dataset:
-        mean, standard_deviation = _normalization_stats(
+        mean, standard_deviation = surface_normalization_stats(
             normalization_dataset, normalization_variable
         )
     normalized = (

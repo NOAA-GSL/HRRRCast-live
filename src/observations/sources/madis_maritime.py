@@ -22,11 +22,11 @@ from ._madis_archive import (
     explicit_archive_file,
     find_local_hourly_archive,
 )
+from ._normalization import surface_normalization_stats
 from ._point_common import (
     normalized_point_arrays,
     resolve_error_stddevs,
     save_point_observations,
-    surface_normalization_stats,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -135,10 +135,6 @@ def _text(values: np.ndarray) -> np.ndarray:
     if values.dtype.kind == "S":
         values = np.char.decode(values, "ascii", errors="ignore")
     return values.astype(str)
-
-
-def _normalization(dataset: xr.Dataset, variable: str) -> tuple[float, float]:
-    return surface_normalization_stats(dataset, variable)
 
 
 def prepare_madis_maritime_observations(
@@ -311,7 +307,9 @@ def prepare_madis_maritime_observations(
             channel = int(channels[variable])
             if channel not in physical:
                 continue
-            mean, standard_deviation = _normalization(normalization, variable)
+            mean, standard_deviation = surface_normalization_stats(
+                normalization, variable
+            )
             values[channel], variances[channel] = normalized_point_arrays(
                 np.asarray(physical[channel], dtype=np.float32),
                 mean,

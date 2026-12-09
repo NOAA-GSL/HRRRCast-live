@@ -42,6 +42,7 @@ from ..schema import (
     format_utc,
     parse_datetime,
 )
+from ._normalization import surface_normalization_stats
 
 
 LOGGER = logging.getLogger(__name__)
@@ -521,27 +522,6 @@ def wind_components(
     )
 
 
-def _normalization_stats(dataset: Any, variable_name: str) -> tuple[float, float]:
-    if variable_name not in dataset:
-        raise KeyError(
-            f"Normalization file does not contain METAR variable {variable_name!r}."
-        )
-    statistics = np.asarray(dataset[variable_name].values)
-    if statistics.ndim == 0 or statistics.shape[0] < 2:
-        raise ValueError(
-            f"Normalization statistics for {variable_name!r} must contain mean and std."
-        )
-    mean = float(np.nanmean(statistics[0]))
-    standard_deviation = float(np.nanmean(statistics[1]))
-    if not np.isfinite(mean):
-        raise ValueError(f"Normalization mean for {variable_name!r} must be finite.")
-    if not np.isfinite(standard_deviation) or standard_deviation <= 0.0:
-        raise ValueError(
-            f"Normalization std for {variable_name!r} must be finite and positive."
-        )
-    return mean, standard_deviation
-
-
 def _finite_number(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
@@ -689,7 +669,9 @@ def prepare_metar_observations(
     with xr.open_dataset(normalization_path) as normalization_dataset:
         for variable in variables:
             channel = channel_indices[variable]
-            mean, standard_deviation = _normalization_stats(normalization_dataset, variable)
+            mean, standard_deviation = surface_normalization_stats(
+                normalization_dataset, variable
+            )
             report_indices = [
                 index
                 for index, report_values in enumerate(physical_by_report)

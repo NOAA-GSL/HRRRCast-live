@@ -28,11 +28,8 @@ from ..channels import (
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc
-from ._point_common import (
-    normalized_point_arrays,
-    pressure_normalization_stats,
-    resolve_error_stddevs,
-)
+from ._normalization import pressure_normalization_stats
+from ._point_common import normalized_point_arrays, resolve_error_stddevs
 from ._madis_archive import (
     download_hourly_archive,
     explicit_archive_file,
@@ -136,10 +133,6 @@ def _qc_values(dataset: xr.Dataset, name: str, shape: tuple[int, ...]) -> np.nda
     if values.dtype.kind == "S":
         values = np.char.decode(values, "ascii", errors="ignore")
     return values.astype("U1")
-
-
-def _normalization_stats(dataset: xr.Dataset, variable: str, level_index: int) -> tuple[float, float]:
-    return pressure_normalization_stats(dataset, variable, level_index)
 
 
 def _read_latest_profiles(paths: Sequence[Path], analysis: datetime, config: ObservationSourceConfig) -> list[dict[str, object]]:
@@ -290,7 +283,9 @@ def prepare_madis_profiler_observations(
     with xr.open_dataset(normalization_path) as normalization:
         for channel, physical_values in values.items():
             variable, level_index = pressure_channel_components(channel)
-            mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
+            mean, standard_deviation = pressure_normalization_stats(
+                normalization, variable, level_index
+            )
             array = np.asarray(physical_values, dtype=np.float32)
             normalized_values[channel], normalized_variances[channel] = (
                 normalized_point_arrays(

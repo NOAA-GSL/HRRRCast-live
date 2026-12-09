@@ -21,10 +21,10 @@ from ..grids import (
 )
 from ..schema import DenseObservationSet, ObservationKind, ObservationMetadata
 from .goes import ObjectStore
+from ._normalization import surface_normalization_stats
 from .mrms import (
     _as_utc_naive,
     _download_object,
-    _normalization_stats,
     _read_grib,
     find_nearest_product,
     mrms_time_from_path,
@@ -387,7 +387,7 @@ def prepare_mrms_qpe_observations(
     normalization_variable = str(options.get("normalization_variable", "APCP"))
     transformed = log_transform_array(regridded_qpe).astype(np.float32)
     with xr.open_dataset(normalization_path) as normalization_dataset:
-        mean, standard_deviation = _normalization_stats(
+        mean, standard_deviation = surface_normalization_stats(
             normalization_dataset, normalization_variable
         )
     normalized = (

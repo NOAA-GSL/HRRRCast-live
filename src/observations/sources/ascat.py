@@ -27,6 +27,7 @@ from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc, parse_datetime
+from ._normalization import surface_normalization_stats
 
 LOGGER = logging.getLogger(__name__)
 _DEFAULT_CMR_ENDPOINT = "https://cmr.earthdata.nasa.gov/search/granules.json"
@@ -298,16 +299,6 @@ def _times(data: xr.DataArray, shape: tuple[int, ...]) -> np.ndarray:
     return _broadcast(decoded, shape, "time")
 
 
-def _normalization_stats(dataset: xr.Dataset, variable: str) -> tuple[float, float]:
-    if variable not in dataset:
-        raise KeyError(f"Normalization variable {variable!r} is missing.")
-    values = np.asarray(dataset[variable].values, dtype=np.float64).reshape(-1)
-    mean, standard_deviation = float(values[0]), float(values[1])
-    if not np.isfinite(mean) or not np.isfinite(standard_deviation) or standard_deviation <= 0:
-        raise ValueError(f"Invalid normalization statistics for {variable!r}.")
-    return mean, standard_deviation
-
-
 def prepare_ascat_observations(
     asset: AscatAsset,
     analysis_time: datetime,
@@ -394,7 +385,9 @@ def prepare_ascat_observations(
     with xr.open_dataset(normalization_path) as normalization:
         for variable in variables:
             channel = int(channel_indices[variable])
-            mean, standard_deviation = _normalization_stats(normalization, variable)
+            mean, standard_deviation = surface_normalization_stats(
+                normalization, variable
+            )
             physical = np.asarray([record[variable] for record in records], dtype=np.float32)
             error = float(errors[variable])
             if error <= 0 or not np.isfinite(error):

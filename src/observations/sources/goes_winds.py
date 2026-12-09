@@ -32,6 +32,7 @@ from ..schema import (
     as_utc,
     format_utc,
 )
+from ._normalization import pressure_normalization_stats
 from .goes import operational_satellite, satellite_from_path, scan_start_from_path
 
 
@@ -300,21 +301,6 @@ def goes_winds_asset_from_path(path: str | Path) -> GoesWindsAsset:
     )
 
 
-def _normalization_stats(
-    dataset: xr.Dataset, variable: str, level_index: int
-) -> tuple[float, float]:
-    if variable not in dataset:
-        raise KeyError(f"Normalization variable {variable!r} is missing.")
-    values = np.asarray(dataset[variable].values, dtype=np.float64)
-    if values.ndim < 2 or values.shape[0] < 2 or level_index >= values.shape[1]:
-        raise ValueError(f"Normalization variable {variable!r} has invalid shape {values.shape}.")
-    mean = float(values[0, level_index])
-    standard_deviation = float(values[1, level_index])
-    if not np.isfinite(mean) or not np.isfinite(standard_deviation) or standard_deviation <= 0:
-        raise ValueError(f"Invalid normalization statistics for {variable!r}.")
-    return mean, standard_deviation
-
-
 def _observation_times(dataset: xr.Dataset) -> np.ndarray:
     if "time" not in dataset:
         raise ValueError("GOES winds file is missing time.")
@@ -452,7 +438,9 @@ def prepare_goes_winds_observations(
                 if not np.any(selected):
                     continue
                 channel = pressure_channel(variable, levels[level_index])
-                mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
+                mean, standard_deviation = pressure_normalization_stats(
+                    normalization, variable, level_index
+                )
                 locations[channel] = np.column_stack(
                     (
                         coordinates[selected, 0],

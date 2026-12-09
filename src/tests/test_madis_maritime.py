@@ -16,10 +16,10 @@ from observations.schema import ObservationKind
 from observations.sources.madis_maritime import (
     MadisMaritimeAsset,
     MadisMaritimeRequestError,
-    _normalization,
     download_madis_maritime,
     prepare_madis_maritime_observations,
 )
+from observations.sources._normalization import surface_normalization_stats
 
 UTC = timezone.utc
 ANALYSIS = datetime(2024, 5, 6, 23, 30, tzinfo=UTC)
@@ -110,7 +110,9 @@ class MadisMaritimeTest(unittest.TestCase):
                 )
             }
         )
-        self.assertEqual(_normalization(statistics, "T2M"), (5.0, 4.0))
+        self.assertEqual(
+            surface_normalization_stats(statistics, "T2M"), (5.0, 4.0)
+        )
 
     def test_nonpositive_error_stddev_is_rejected(self) -> None:
         source_config = config()

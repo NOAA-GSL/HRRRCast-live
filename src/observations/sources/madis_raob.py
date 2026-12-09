@@ -26,11 +26,8 @@ from ..schema import (
     as_utc,
     format_utc,
 )
-from ._point_common import (
-    normalized_point_arrays,
-    pressure_normalization_stats,
-    resolve_error_stddevs,
-)
+from ._normalization import pressure_normalization_stats
+from ._point_common import normalized_point_arrays, resolve_error_stddevs
 from ._madis_archive import (
     download_hourly_archive,
     explicit_archive_file,
@@ -144,12 +141,6 @@ def _qc_valid(dataset: xr.Dataset, name: str) -> np.ndarray:
         return np.ones(dataset["prMan"].shape, dtype=bool)
     descriptors = _decode_strings(dataset[name].values)
     return ~np.isin(np.char.upper(descriptors), tuple(_REJECTED_QC))
-
-
-def _normalization_stats(
-    dataset: xr.Dataset, variable_name: str, level_index: int
-) -> tuple[float, float]:
-    return pressure_normalization_stats(dataset, variable_name, level_index)
 
 
 def _specific_humidity(dewpoint_kelvin: np.ndarray, pressure_hpa: np.ndarray) -> np.ndarray:
@@ -376,7 +367,9 @@ def prepare_madis_radiosonde_observations(
 
         for channel, values_list in physical_values.items():
             variable, level_index = pressure_channel_components(channel)
-            mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
+            mean, standard_deviation = pressure_normalization_stats(
+                normalization, variable, level_index
+            )
             values = np.asarray(values_list, dtype=np.float32)
             normalized_values[channel], normalized_variances[channel] = (
                 normalized_point_arrays(

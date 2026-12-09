@@ -40,6 +40,7 @@ from ..schema import (
     format_utc,
     parse_datetime,
 )
+from ._normalization import surface_normalization_stats
 
 
 LOGGER = logging.getLogger(__name__)
@@ -576,21 +577,6 @@ def ndbc_asset_from_path(path: str | Path) -> NdbcAsset:
     )
 
 
-def _normalization_stats(dataset: xr.Dataset, variable: str) -> tuple[float, float]:
-    if variable not in dataset:
-        raise KeyError(f"Normalization file does not contain NDBC variable {variable!r}.")
-    statistics = np.asarray(dataset[variable].values, dtype=np.float64)
-    if statistics.ndim == 0 or statistics.shape[0] < 2:
-        raise ValueError(
-            f"Normalization statistics for {variable!r} must contain mean and std."
-        )
-    mean = float(np.nanmean(statistics[0]))
-    standard_deviation = float(np.nanmean(statistics[1]))
-    if not np.isfinite(mean) or not np.isfinite(standard_deviation) or standard_deviation <= 0.0:
-        raise ValueError(f"Normalization mean/std for {variable!r} must be finite and std positive.")
-    return mean, standard_deviation
-
-
 def _configured_variables(
     config: ObservationSourceConfig,
 ) -> tuple[tuple[str, ...], dict[str, int], dict[str, float]]:
@@ -671,7 +657,9 @@ def prepare_ndbc_observations(
                 LOGGER.warning("No selected NDBC reports contain %s.", variable)
                 continue
             channel = channels[variable]
-            mean, standard_deviation = _normalization_stats(normalization, variable)
+            mean, standard_deviation = surface_normalization_stats(
+                normalization, variable
+            )
             raw_values = np.asarray([physical[index][variable] for index in indices], dtype=np.float32)
             locations[channel] = np.column_stack(
                 (

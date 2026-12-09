@@ -27,11 +27,8 @@ from ..schema import (
     as_utc,
     format_utc,
 )
-from ._point_common import (
-    normalized_point_arrays,
-    pressure_normalization_stats,
-    resolve_error_stddevs,
-)
+from ._normalization import pressure_normalization_stats
+from ._point_common import normalized_point_arrays, resolve_error_stddevs
 from ._madis_archive import (
     download_hourly_archive,
     explicit_archive_file,
@@ -231,12 +228,6 @@ def _nearest_level_index(
     if passes_log or passes_hpa:
         return nearest
     return None
-
-
-def _normalization_stats(
-    dataset: xr.Dataset, variable_name: str, level_index: int
-) -> tuple[float, float]:
-    return pressure_normalization_stats(dataset, variable_name, level_index)
 
 
 def _read_reports(
@@ -504,7 +495,9 @@ def prepare_madis_acars_observations(
 
         for channel, values_list in physical_values.items():
             variable, level_index = pressure_channel_components(channel)
-            mean, standard_deviation = _normalization_stats(normalization, variable, level_index)
+            mean, standard_deviation = pressure_normalization_stats(
+                normalization, variable, level_index
+            )
             values = np.asarray(values_list, dtype=np.float32)
             normalized_values[channel], normalized_variances[channel] = (
                 normalized_point_arrays(
