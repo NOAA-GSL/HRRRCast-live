@@ -153,8 +153,9 @@ class PreprocessedDataLoader:
 class ForecastModel:
     """Handles model loading and inference."""
 
-    def __init__(self):
+    def __init__(self, use_tf_function: bool = False):
         self.model = None
+        self.use_tf_function = use_tf_function
         self._predict_fn = None
         self._predict_signature = None
         self._input_dtype = None
@@ -200,7 +201,10 @@ class ForecastModel:
                 compile=False
             )
             self._input_dtype = tf.float32
-            logger.info("Model loaded successfully")
+            logger.info(
+                "Model loaded successfully; inference mode: %s",
+                "tf.function" if self.use_tf_function else "eager",
+            )
         except Exception as e:
             logger.error(f"Error loading model: {e}")
             raise
@@ -236,6 +240,9 @@ class ForecastModel:
                 input_data,
                 dtype=self._input_dtype,
             )
+            if not self.use_tf_function:
+                return self.model(input_tensor, training=False)
+
             input_shape = tuple(input_tensor.shape.as_list())
             if any(dimension is None for dimension in input_shape):
                 raise ValueError(
@@ -2137,7 +2144,9 @@ def main():
         # Run data assimilation
         if args.run_da:
             tf.keras.mixed_precision.set_global_policy("mixed_bfloat16")
-            sda_model = ForecastModel()
+            # SDA requires a traced model call so GradientTape can propagate
+            # guidance through the denoiser efficiently.
+            sda_model = ForecastModel(use_tf_function=True)
             sda_model.load_model(args.sda_model_path)
 
             run_data_assimilation(
@@ -2151,7 +2160,9 @@ def main():
 
         # Run forecast with the main model
         if True:
-            model = ForecastModel()
+            # Preserve the pre-DA eager inference behavior for forecasts. This
+            # avoids retaining shape-specific traced graphs across batches.
+            model = ForecastModel(use_tf_function=False)
             model.load_model(args.model_path)
 
             run_weather_forecast(
