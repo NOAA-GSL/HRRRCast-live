@@ -1850,8 +1850,8 @@ class WeatherForecaster:
                 if positive_effective_counts.size
                 else 1.0
             )
-            minimum_background_scale = 0.1
-            maximum_background_scale = 0.25
+            minimum_background_scale = 0.05
+            maximum_background_scale = 2.5 * minimum_background_scale
             background_guidance_scale = (
                 minimum_background_scale
                 + (maximum_background_scale - minimum_background_scale)
