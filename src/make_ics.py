@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import os
+from pathlib import Path
 import sys
 from datetime import datetime, timedelta
 from typing import Dict, Tuple
@@ -104,7 +105,8 @@ class GRIBPreprocessor:
             return data - mean
         return (data - mean) / std
     
-    def process_pressure_levels(self, pres_file: str, norm_file: str) -> Tuple[np.ndarray, np.ndarray]:
+    def process_pressure_levels(self, pres_file: str, norm_file: str,
+                                forecast_background: bool = False) -> Tuple[np.ndarray, np.ndarray]:
         """Load and normalize pressure-level variables using per-variable stats.
 
         The normalization file now contains separate variables (UGRD, VGRD, VVEL, TMP, HGT, SPFH)
@@ -133,12 +135,13 @@ class GRIBPreprocessor:
             normalized_vals, raw_vals = [], []
             logger.info("Processing pressure level variables with per-variable normalization...")
 
-            # Attempt to load previous hour 1h pressure forecast file (downloaded alongside analysis) for VVEL replacement
+            # HRRR analyses use previous-cycle f01 VVEL. Forecast backgrounds
+            # already contain forecast VVEL and must not be overwritten.
             prev_vvel_vals = {}  # dict mapping level_idx to VVEL values
             try:
                 base_name = os.path.basename(pres_file)  # hrrr_YYYYMMDD_HH_pressure.grib2
                 parts = base_name.split('_')
-                if len(parts) >= 4:
+                if not forecast_background and len(parts) >= 4:
                     ymd = parts[1]
                     hh = parts[2]
                     cur_dt = datetime.strptime(ymd+hh, "%Y%m%d%H")
@@ -231,7 +234,8 @@ class GRIBPreprocessor:
             logger.error(f"Error processing pressure levels: {e}")
             raise
     
-    def process_surface_variables(self, sfc_file: str, norm_file: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
+    def process_surface_variables(self, sfc_file: str, norm_file: str,
+                                  forecast_background: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
         """Load and normalize surface and constant variables using per-variable stats.
 
         Returns:
@@ -271,12 +275,13 @@ class GRIBPreprocessor:
                     logger.warning(f"Failed to retrieve {var_name}: {e}")
                     return None
 
-            # Attempt to load previous hour 1h surface forecast file (downloaded alongside analysis) for APCP replacement
+            # HRRR analyses use previous-cycle f01 APCP. Forecast backgrounds
+            # already contain one-hour APCP and must not be overwritten.
             prev_apcp_vals = None
             try:
                 base_name = os.path.basename(sfc_file)  # hrrr_YYYYMMDD_HH_surface.grib2
                 parts = base_name.split('_')
-                if len(parts) >= 4:
+                if not forecast_background and len(parts) >= 4:
                     ymd = parts[1]
                     hh = parts[2]
                     cur_dt = datetime.strptime(ymd+hh, "%Y%m%d%H")
@@ -396,7 +401,8 @@ class GRIBPreprocessor:
 
 
 def preprocess_grib_data(norm_file: str, datetime_str: str,
-                        base_dir: str = "./", output_dir: str = "./"):
+                        base_dir: str = "./", output_dir: str = "./",
+                        forecast_background: bool = False):
     """Main preprocessing function."""
     try:
         # Validate inputs
@@ -408,6 +414,19 @@ def preprocess_grib_data(norm_file: str, datetime_str: str,
         filedate_str = f"{init_year}{init_month}{init_day}_{init_hh}"
         hrrr_pres_file = f"{base_dir}/{date_str}/hrrr_{filedate_str}_pressure.grib2"
         hrrr_sfc_file = f"{base_dir}/{date_str}/hrrr_{filedate_str}_surface.grib2"
+        hrrrcast_files = sorted(
+            (Path(base_dir) / date_str).glob(
+                f"hrrrcast_{filedate_str}_f??.grib2"
+            )
+        )
+
+        # HRRRCast packages pressure and surface fields in one file. Prefer it
+        # when downloaded; otherwise retain the existing split-HRRR workflow.
+        if forecast_background and hrrrcast_files:
+            hrrrcast_file = str(hrrrcast_files[0])
+            logger.info(f"Using combined HRRRCast background: {hrrrcast_file}")
+            hrrr_pres_file = hrrrcast_file
+            hrrr_sfc_file = hrrrcast_file
         
         # Create output directory if it doesn't exist
         utils.make_directory(f"{output_dir}/{date_str}")
@@ -424,10 +443,18 @@ def preprocess_grib_data(norm_file: str, datetime_str: str,
         
         # Process GRIB data
         logger.info("Processing pressure level data...")
-        pres_norm = preprocessor.process_pressure_levels(hrrr_pres_file, norm_file)
+        pres_norm = preprocessor.process_pressure_levels(
+            hrrr_pres_file,
+            norm_file,
+            forecast_background=forecast_background,
+        )
         
         logger.info("Processing surface data...")
-        sfc_norm, lats, lons, const_raw = preprocessor.process_surface_variables(hrrr_sfc_file, norm_file)
+        sfc_norm, lats, lons, const_raw = preprocessor.process_surface_variables(
+            hrrr_sfc_file,
+            norm_file,
+            forecast_background=forecast_background,
+        )
         
         # Validate grid dimensions
         expected_shape = (config.grid_height, config.grid_width)
@@ -475,6 +502,11 @@ def parse_arguments():
                        help='Forecast initialization time in format YYYY-MM-DDTHH (e.g., "2024-05-06T23")')
     parser.add_argument("--base_dir", default="./", help="Base directory for input GRIB files")
     parser.add_argument("--output_dir", default="./", help="Output directory for preprocessed data")
+    parser.add_argument(
+        "--forecast-background", "--forecast_background",
+        action="store_true",
+        help="Process an f01 forecast background and skip analysis-only APCP/VVEL replacement",
+    )
     parser.add_argument("--log_level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"],
                        help="Logging level")
     
@@ -492,7 +524,8 @@ def main():
             norm_file=args.norm_file,
             datetime_str=args.inittime,
             base_dir=args.base_dir,
-            output_dir=args.output_dir
+            output_dir=args.output_dir,
+            forecast_background=args.forecast_background,
         )
         logger.info(f"Preprocessing complete. Output saved to: {output_file}")
     except Exception as e:

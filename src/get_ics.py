@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""
-HRRR Initial Conditions Downloader
-Downloads HRRR GRIB2 files for initial conditions.
-"""
+"""Download HRRRCast/HRRR GRIB2 initial-condition backgrounds."""
 
 import argparse
 import logging
+import shutil
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -18,10 +16,11 @@ from utils import setup_logging, create_output_directory, download_file_with_ret
 # Configuration
 # -------------------------------
 class Config:
-    """Configuration class for HRRR data downloader."""
+    """Configuration for HRRRCast and HRRR downloads."""
     
     # Base URLs
     HRRR_BASE_URL = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
+    HRRRCAST_BASE_URL = "https://noaa-gsl-experimental-pds.s3.amazonaws.com/HRRRCast"
     
     # File types (forecast hour is appended when constructing the URL)
     HRRR_FILE_TYPES = {
@@ -36,7 +35,7 @@ class Config:
 
 
 # -------------------------------
-# HRRR Download Functions
+# HRRRCast/HRRR Download Functions
 # -------------------------------
 def get_hrrr_urls(year: str, month: str, day: str, hour: str,
                   forecast_hour: int = 0, output_date: Optional[str] = None,
@@ -54,6 +53,81 @@ def get_hrrr_urls(year: str, month: str, day: str, hour: str,
         urls.append((url, filename))
     
     return urls
+
+
+def get_hrrrcast_url(year: str, month: str, day: str, hour: str,
+                     forecast_hour: int = 1, output_date: Optional[str] = None,
+                     output_hour: Optional[str] = None) -> Tuple[str, str]:
+    """Generate the URL and local name for one combined HRRRCast member file."""
+    date_str = f"{year}{month}{day}"
+    output_date = output_date or date_str
+    output_hour = output_hour or hour
+    remote_name = f"hrrrcast.m00.t{hour}z.pgrb2.f{forecast_hour:02d}"
+    url = f"{Config.HRRRCAST_BASE_URL}/{date_str}/{hour}/{remote_name}"
+    filename = f"hrrrcast_{output_date}_{output_hour}_f{forecast_hour:02d}.grib2"
+    return url, filename
+
+
+def download_hrrrcast_file(year: str, month: str, day: str, hour: str,
+                           output_dir: Path, forecast_hour: int = 1,
+                           output_date: Optional[str] = None,
+                           output_hour: Optional[str] = None) -> bool:
+    """Download one combined HRRRCast deterministic-member GRIB2 file."""
+    logger = logging.getLogger(__name__)
+    url, filename = get_hrrrcast_url(
+        year, month, day, hour, forecast_hour, output_date, output_hour
+    )
+    logger.info(
+        f"Downloading HRRRCast m00 f{forecast_hour:02d} forecast from the "
+        f"{year}-{month}-{day} {hour}:00 UTC cycle"
+    )
+    result = download_file_with_retry(url, str(output_dir / filename))
+    if result:
+        logger.info(f"Downloaded combined HRRRCast background: {filename}")
+    else:
+        (output_dir / filename).unlink(missing_ok=True)
+    return result
+
+
+def copy_local_hrrrcast_f01(source_dt, local_base_dir: str,
+                            output_dir: Path, output_date: str,
+                            output_hour: str) -> bool:
+    """Copy the previous local HRRRCast m00 f01 into the IC directory."""
+    logger = logging.getLogger(__name__)
+    source_date = source_dt.strftime('%Y%m%d')
+    source_hour = source_dt.strftime('%H')
+    source = (
+        Path(local_base_dir)
+        / source_date
+        / source_hour
+        / f"hrrrcast.m00.t{source_hour}z.pgrb2.f01"
+    )
+    _, destination_name = get_hrrrcast_url(
+        source_dt.strftime('%Y'),
+        source_dt.strftime('%m'),
+        source_dt.strftime('%d'),
+        source_hour,
+        forecast_hour=1,
+        output_date=output_date,
+        output_hour=output_hour,
+    )
+    destination = output_dir / destination_name
+    temporary = destination.with_suffix(f"{destination.suffix}.part")
+
+    if not source.is_file() or source.stat().st_size == 0:
+        logger.info(f"Local HRRRCast background not found: {source}")
+        return False
+
+    try:
+        shutil.copy2(source, temporary)
+        temporary.replace(destination)
+        logger.info(f"Copied local HRRRCast background: {source} -> {destination}")
+        return True
+    except OSError as e:
+        temporary.unlink(missing_ok=True)
+        logger.warning(f"Failed to copy local HRRRCast background {source}: {e}")
+        return False
+
 
 def download_hrrr_files(year: str, month: str, day: str, hour: str,
                         output_dir: Path, forecast_hour: int = 0,
@@ -96,9 +170,21 @@ def download_hrrr_files(year: str, month: str, day: str, hour: str,
 # Main Functions
 # -------------------------------
 def download_hrrr_data(datetime_str: str, base_dir: str = "{DATAROOT}/",
-                       forecast_background: bool = False) -> dict:
-    """Download HRRR analysis data or the previous cycle's f01 background."""
+                       forecast_background: bool = False,
+                       hrrrcast_lookback_hours: int = 6,
+                       local_hrrrcast_dir: Optional[str] = None) -> dict:
+    """Download an analysis or a forecast background valid at initialization.
+
+    Forecast backgrounds first copy the local t-1 HRRRCast f01 when available.
+    Otherwise, remote HRRRCast cycles are searched from t-1 through the
+    configured lookback limit, using the corresponding forecast lead so every
+    candidate is valid at t. HRRR pressure/surface f01 files are the final
+    fallback.
+    """
     logger = logging.getLogger(__name__)
+
+    if hrrrcast_lookback_hours < 1:
+        raise ValueError("hrrrcast_lookback_hours must be at least 1")
     
     # Validate inputs
     init_datetime, year, month, day, hour = utils.validate_datetime(datetime_str)
@@ -108,9 +194,17 @@ def download_hrrr_data(datetime_str: str, base_dir: str = "{DATAROOT}/",
     output_dir = create_output_directory(base_dir, date_str)
     logger.info(f"Output directory: {output_dir}")
     
-    results = {'hrrr': [], 'prev_hour_surface_f01': False, 'prev_hour_pressure_f01': False}
+    results = {
+        'hrrr': [],
+        'hrrrcast': [],
+        'hrrrcast_forecast_hour': None,
+        'hrrrcast_origin': None,
+        'source': None,
+        'prev_hour_surface_f01': False,
+        'prev_hour_pressure_f01': False,
+    }
     
-    # Download HRRR data
+    # Download the preferred background source.
     try:
         source_dt = init_datetime - timedelta(hours=1) if forecast_background else init_datetime
         source_year = source_dt.strftime('%Y')
@@ -119,19 +213,71 @@ def download_hrrr_data(datetime_str: str, base_dir: str = "{DATAROOT}/",
         source_hour = source_dt.strftime('%H')
         forecast_hour = 1 if forecast_background else 0
 
-        hrrr_results = download_hrrr_files(
-            source_year, source_month, source_day, source_hour, output_dir,
-            forecast_hour=forecast_hour,
-            output_date=f"{year}{month}{day}",
-            output_hour=hour
-        )
-        results['hrrr'] = hrrr_results
+        if forecast_background:
+            hrrrcast_result = copy_local_hrrrcast_f01(
+                source_dt,
+                local_hrrrcast_dir or base_dir,
+                output_dir,
+                f"{year}{month}{day}",
+                hour,
+            )
+            if hrrrcast_result:
+                results['hrrrcast'] = [True]
+                results['hrrrcast_forecast_hour'] = 1
+                results['hrrrcast_origin'] = 'local'
+            else:
+                for lead_hour in range(1, hrrrcast_lookback_hours + 1):
+                    candidate_dt = init_datetime - timedelta(hours=lead_hour)
+                    hrrrcast_result = download_hrrrcast_file(
+                        candidate_dt.strftime('%Y'),
+                        candidate_dt.strftime('%m'),
+                        candidate_dt.strftime('%d'),
+                        candidate_dt.strftime('%H'),
+                        output_dir,
+                        forecast_hour=lead_hour,
+                        output_date=f"{year}{month}{day}",
+                        output_hour=hour,
+                    )
+                    if hrrrcast_result:
+                        results['hrrrcast'] = [True]
+                        results['hrrrcast_forecast_hour'] = lead_hour
+                        results['hrrrcast_origin'] = 'remote'
+                        break
+        else:
+            hrrrcast_result = False
+
+        if hrrrcast_result:
+            results['source'] = 'hrrrcast'
+            logger.info(
+                "Using %s HRRRCast m00 f%02d as the forecast background",
+                results['hrrrcast_origin'],
+                results['hrrrcast_forecast_hour'],
+            )
+        else:
+            if forecast_background:
+                logger.warning(
+                    "No HRRRCast background was available within %d hours; "
+                    "falling back to HRRR f01",
+                    hrrrcast_lookback_hours,
+                )
+
+        if not hrrrcast_result:
+            hrrr_results = download_hrrr_files(
+                source_year, source_month, source_day, source_hour, output_dir,
+                forecast_hour=forecast_hour,
+                output_date=f"{year}{month}{day}",
+                output_hour=hour
+            )
+            results['hrrr'] = hrrr_results
+            if all(hrrr_results):
+                results['source'] = 'hrrr'
     except Exception as e:
-        logger.error(f"Error downloading HRRR data: {e}")
-        results['hrrr'] = [False, False]
+        logger.error(f"Error downloading background data: {e}")
+        if not results['hrrr'] and not results['hrrrcast']:
+            results['hrrr'] = [False, False]
 
     # Analysis APCP is replaced downstream with the previous cycle's f01 APCP.
-    # In forecast-background mode the main surface file is already that f01 file.
+    # In forecast-background mode the main file is already valid at initialization.
     if not forecast_background:
 
         # Also download previous hour cycle's 1h surface forecast (wrfsfcf01.grib2)
@@ -177,7 +323,7 @@ def download_hrrr_data(datetime_str: str, base_dir: str = "{DATAROOT}/",
 def main():
     """Main function with argument parsing."""
     parser = argparse.ArgumentParser(
-        description="Download HRRR initial conditions",
+        description="Download HRRRCast/HRRR initial conditions",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -192,7 +338,15 @@ Examples:
                        help='Forecast initialization time in format YYYY-MM-DDTHH (e.g., "2024-05-06T23")')
     parser.add_argument('--base_dir', default='./', help='Base directory for downloads (default: ./)')
     parser.add_argument('--forecast-background', '--forecast_background', action='store_true',
-                       help='Use pressure and surface f01 forecasts from the previous HRRR cycle instead of analyses')
+                       help='Prefer a recent HRRRCast background, with HRRR f01 fallback')
+    parser.add_argument(
+        '--hrrrcast-lookback-hours', type=int, default=6, metavar='HOURS',
+        help='Oldest HRRRCast cycle to try for a forecast background (default: 6)',
+    )
+    parser.add_argument(
+        '--local-hrrrcast-dir', '--local_hrrrcast_dir', default=None, metavar='DIR',
+        help='Local HRRRCast cycle archive to check first (default: base_dir)',
+    )
     parser.add_argument('--log_level', default='INFO', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
                        help='Set logging level (default: INFO)')
     
@@ -202,19 +356,31 @@ Examples:
     logger = setup_logging(args.log_level)
     
     try:
-        # Download HRRR data
+        # Download the preferred background source.
         results = download_hrrr_data(
-            args.inittime, args.base_dir, args.forecast_background
+            args.inittime,
+            args.base_dir,
+            args.forecast_background,
+            args.hrrrcast_lookback_hours,
+            args.local_hrrrcast_dir,
         )
         
         # Summary
-        supplemental_results = [
-            result for name, result in results.items() if name != 'hrrr'
-        ]
-        total_successful = sum(results['hrrr']) + sum(supplemental_results)
-        total_attempted = len(results['hrrr']) + len(supplemental_results)
+        if args.forecast_background and results['source'] == 'hrrrcast':
+            download_results = results['hrrrcast']
+        elif args.forecast_background and results['source'] == 'hrrr':
+            download_results = results['hrrr']
+        else:
+            download_results = (
+                results['hrrr']
+                + [results['prev_hour_surface_f01'], results['prev_hour_pressure_f01']]
+            )
+        total_successful = sum(download_results)
+        total_attempted = len(download_results)
 
         logger.info(f"Download summary: {total_successful}/{total_attempted} files successful")
+        if results['source']:
+            logger.info(f"Selected background source: {results['source'].upper()}")
 
         if total_successful == 0:
             logger.error("No files were downloaded successfully")
