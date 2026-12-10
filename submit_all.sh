@@ -11,6 +11,7 @@ DATAROOT=${6:-`pwd`}
 RUNPLOT=${7:-"YES"}
 ENVMODE=${8:-``}
 RUNCLEANUP=${9:-"NO"}
+RUNDA=${10:-"NO"}
 
 ACCNR=${ACCNR:-gsd-hpcs}
 FCST_ACCNR=${FCST_ACCNR:-$ACCNR}
@@ -37,6 +38,8 @@ fi
 
 GET_ICS_WALLTIME="00:10:00"
 MAKE_ICS_WALLTIME="00:10:00"
+GET_OBS_WALLTIME="00:10:00"
+MAKE_OBS_WALLTIME="00:10:00"
 PLOT_WALLTIME="00:30:00"
 
 # set deadline only for near-realtime non-synoptic runs
@@ -84,6 +87,12 @@ atparse < $PACKAGEROOT/jobs/job-get-bcs.sh > $DATAROOT/logs/job-get-bcs.sh
 jobid2=$(submit_with_check sbatch --parsable $DATAROOT/logs/job-get-bcs.sh)
 echo "Submitted job: $jobid2"
 
+if [ "$RUNDA" == "YES" ]; then
+    atparse < $PACKAGEROOT/jobs/job-get-obs.sh > $DATAROOT/logs/job-get-obs.sh
+    jobid_obs_get=$(submit_with_check sbatch --parsable $DATAROOT/logs/job-get-obs.sh)
+    echo "Submitted observation download job: $jobid_obs_get"
+fi
+
 atparse < $PACKAGEROOT/jobs/job-make-ics.sh > $DATAROOT/logs/job-make-ics.sh
 jobid3=$(submit_with_check sbatch --dependency=afterok:$jobid1 --parsable $DATAROOT/logs/job-make-ics.sh)
 echo "Submitted job: $jobid3"
@@ -92,9 +101,17 @@ atparse < $PACKAGEROOT/jobs/job-make-bcs.sh > $DATAROOT/logs/job-make-bcs.sh
 jobid4=$(submit_with_check sbatch --dependency=afterok:$jobid2 --parsable $DATAROOT/logs/job-make-bcs.sh)
 echo "Submitted job: $jobid4"
 
+forecast_dependencies="$jobid3:$jobid4"
+if [ "$RUNDA" == "YES" ]; then
+    atparse < $PACKAGEROOT/jobs/job-make-obs.sh > $DATAROOT/logs/job-make-obs.sh
+    jobid_obs_make=$(submit_with_check sbatch --dependency=afterok:$jobid1:$jobid_obs_get --parsable $DATAROOT/logs/job-make-obs.sh)
+    echo "Submitted observation preparation job: $jobid_obs_make"
+    forecast_dependencies="$forecast_dependencies:$jobid_obs_make"
+fi
+
 # submit forecasts as a job array over GPU slots; member range computed in job-fcst.sh
 atparse < $PACKAGEROOT/jobs/job-fcst.sh > $DATAROOT/logs/job-fcst.sh
-jobid5=$(submit_with_check sbatch --dependency=afterok:$jobid3:$jobid4 --array=0-$((N_GPUS-1)) --wait-all-nodes=1 ${FCST_RESERVATION} --parsable $DATAROOT/logs/job-fcst.sh)
+jobid5=$(submit_with_check sbatch --dependency=afterok:$forecast_dependencies --array=0-$((N_GPUS-1)) --wait-all-nodes=1 ${FCST_RESERVATION} --parsable $DATAROOT/logs/job-fcst.sh)
 echo "Submitted forecast job array: $jobid5"
 last_jobid=$jobid5
 

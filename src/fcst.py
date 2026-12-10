@@ -14,9 +14,9 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 
@@ -35,8 +35,7 @@ except ImportError as e:
 
 from diffusion_params import (
     NUM_DIFFUSION_STEPS,
-    NUM_INFERENCE_STEPS,
-    INFERENCE_STEPS,
+    compute_inference_steps,
     compute_epsilon,
     ddpm,
     ddim,
@@ -46,6 +45,23 @@ from diffusion_params import (
 from transform import (
     inverse_log_transform_array,
     inverse_neg_log_transform_array,
+)
+from score_based_da import (
+    DenseGuidance,
+    PointGuidance,
+    compute_sda_posterior_guidance,
+    build_observation_operator,
+    create_pseudo_station_locations,
+    merge_real_observation_data,
+    merge_real_station_locations,
+    compute_observation_density_factors,
+)
+from observations import (
+    DEFAULT_OBSERVATION_CONFIG,
+    DenseObservationSet,
+    ObservationKind,
+    ObservationPipelineConfig,
+    PointObservationSet,
 )
 import utils
 from utils import setup_logging
@@ -137,13 +153,14 @@ class PreprocessedDataLoader:
 class ForecastModel:
     """Handles model loading and inference."""
 
-    def __init__(self, model_path: str):
-        self.model_path = model_path
+    def __init__(self):
         self.model = None
-        self._setup_tf_environment()
-        self._load_model()
+        self._predict_fn = None
+        self._predict_signature = None
+        self._input_dtype = None
 
-    def _setup_tf_environment(self) -> None:
+    @staticmethod
+    def setup_tf_environment() -> None:
         """ 
         Set up the TensorFlow environment for optimal performance.
         """
@@ -166,30 +183,85 @@ class ForecastModel:
         # set JIT compilation of graphs
         tf.config.optimizer.set_jit(True)
     
-    def _load_model(self):
-        """Load the TensorFlow model."""
-        if not os.path.exists(self.model_path):
-            raise FileNotFoundError(f"Model file not found: {self.model_path}")
+    def load_model(self, model_path: str):
+        """Load the TensorFlow model.
+        
+        Args:
+            model_path: Path to the model file to load
+        """
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"Model file not found: {model_path}")
         
         try:
-            logger.info(f"Loading model from {self.model_path}")
+            logger.info(f"Loading model from {model_path}")
             self.model = tf.keras.models.load_model(
-                self.model_path, 
+                model_path, 
                 safe_mode=False, 
                 compile=False
             )
+            self._input_dtype = tf.float32
             logger.info("Model loaded successfully")
         except Exception as e:
             logger.error(f"Error loading model: {e}")
             raise
     
-    def predict(self, input_data: np.ndarray) -> np.ndarray:
+    def unload_model(self):
+        """Unload the current model and free memory."""
+        if self.model is not None:
+            logger.info("Unloading model")
+            # The traced function closes over the model, so release it before
+            # deleting the public model reference.
+            self._predict_fn = None
+            self._predict_signature = None
+            self._input_dtype = None
+            del self.model
+            self.model = None
+            # Force garbage collection to free GPU memory
+            import gc
+            gc.collect()
+            tf.keras.backend.clear_session()
+            logger.info("Model unloaded successfully")
+        else:
+            logger.warning("No model to unload")
+    
+    def predict(
+        self, input_data: Union[np.ndarray, tf.Tensor]
+    ) -> tf.Tensor:
         """Make prediction using the loaded model."""
         if self.model is None:
             raise RuntimeError("Model not loaded")
         
         try:
-            return self.model(input_data, training=False)
+            input_tensor = tf.convert_to_tensor(
+                input_data,
+                dtype=self._input_dtype,
+            )
+            input_shape = tuple(input_tensor.shape.as_list())
+            if any(dimension is None for dimension in input_shape):
+                raise ValueError(
+                    "Model prediction requires a fully defined input shape; "
+                    f"received {input_shape}."
+                )
+
+            input_signature = tf.TensorSpec(
+                shape=input_shape,
+                dtype=self._input_dtype,
+            )
+            if self._predict_signature != input_signature:
+                loaded_model = self.model
+
+                @tf.function(input_signature=[input_signature])
+                def predict_fn(concrete_input: tf.Tensor) -> tf.Tensor:
+                    return loaded_model(concrete_input, training=False)
+
+                self._predict_fn = predict_fn
+                self._predict_signature = input_signature
+                logger.info(
+                    "Tracing model inference with signature %s",
+                    input_signature,
+                )
+
+            return self._predict_fn(input_tensor)
         except Exception as e:
             logger.error(f"Error during model prediction: {e}")
             raise
@@ -225,6 +297,8 @@ class WeatherForecaster:
         self.pmm_alpha = pmm_alpha
         self.diffusion_sampler = diffusion_sampler
         self.noise_rho = noise_rho
+
+        self.inference_steps = None
 
         # log-transform variables list
         self.LOG_TRANSFORM_VARS = [
@@ -270,32 +344,9 @@ class WeatherForecaster:
             logger.error(f"Error loading/processing normalization file: {e}")
             raise
 
-        # Initialize per-member base noise anchors (on-the-fly generation in predict)
-        logger.info(f"Initializing member anchors for {len(self.members)} members")
+        # Forecast-only noise anchors are allocated after data assimilation so
+        # they do not consume GPU memory during the SDA denoiser backward pass.
         self.member_anchors: Dict[int, tf.Tensor] = {}
-
-        # Generate the base anchor for each member
-        for member in self.members:
-            if self.use_diffusion:
-                anchor = tf.random.stateless_normal(
-                    shape=(nlat, nlon, self.predicted_channels),
-                    dtype=tf.float32,
-                    seed=[member, 0]
-                )
-                anchor = tf.expand_dims(anchor, axis=0)
-            else:
-                anchor = tf.random.stateless_uniform(
-                    shape=(),
-                    minval=0.0,
-                    maxval=1.0,
-                    dtype=tf.float32,
-                    seed=[member, 0]
-                )
-                anchor = tf.tile(
-                    tf.reshape(anchor, (1, 1, 1, 1)),
-                    [1, nlat, nlon, 1]
-                )
-            self.member_anchors[member] = anchor
 
         # Per-member cumulative precipitation accumulation (diagnostic-only).
         # This is not part of the model state; it is maintained separately so we can
@@ -304,7 +355,53 @@ class WeatherForecaster:
             member: np.zeros((nlat, nlon), dtype=np.float32) for member in self.members
         }
 
-        logger.info("Member anchors initialized; noise will be generated on-the-fly during inference")
+    def _initialize_member_anchors(self) -> None:
+        """Allocate forecast noise anchors after data assimilation completes."""
+        if self.member_anchors:
+            return
+
+        nlat, nlon = self.input_shape[1], self.input_shape[2]
+        logger.info("Initializing member anchors for %d members", len(self.members))
+        for member in self.members:
+            if self.use_diffusion:
+                anchor = tf.random.stateless_normal(
+                    shape=(nlat, nlon, self.predicted_channels),
+                    dtype=tf.float32,
+                    seed=[member, 0],
+                )
+                anchor = tf.expand_dims(anchor, axis=0)
+            else:
+                anchor = tf.random.stateless_uniform(
+                    shape=(),
+                    minval=0.0,
+                    maxval=1.0,
+                    dtype=tf.float32,
+                    seed=[member, 0],
+                )
+                anchor = tf.tile(
+                    tf.reshape(anchor, (1, 1, 1, 1)),
+                    [1, nlat, nlon, 1],
+                )
+            self.member_anchors[member] = anchor
+        logger.info(
+            "Member anchors initialized; noise will be generated on-the-fly "
+            "during inference"
+        )
+
+
+    def _compute_inference_steps(self, args, is_da: bool) -> None:
+        num_inference_steps = (
+            args.da_inference_steps if is_da else args.forecast_inference_steps
+        )
+        self.inference_steps = tf.constant(
+            compute_inference_steps(num_inference_steps),
+            dtype=tf.int32,
+        )
+        logging.info(
+            "Using %d diffusion inference steps for %s",
+            num_inference_steps,
+            "data assimilation" if is_da else "forecasting",
+        )
 
 
     def _init_channel_stats(self, ds_norm: xr.Dataset):
@@ -439,6 +536,7 @@ class WeatherForecaster:
         except Exception as e:
             logger.error(f"Error in denormalization: {e}")
             raise
+
 
     def _apply_inverse_transforms(self, ds: xr.Dataset) -> xr.Dataset:
         """Apply inverse transforms to variables stored in log/signed-log space.
@@ -779,32 +877,33 @@ class WeatherForecaster:
                 return x_0_pred, eps
 
             # iterate over diffusion steps
+            n_steps = tf.shape(self.inference_steps)[0]
             prev_x0 = None
             prev_h = None
-            for t_ in range(NUM_INFERENCE_STEPS):
-                ti = NUM_INFERENCE_STEPS - 1 - t_
-                t = INFERENCE_STEPS[ti]
+            for t_ in tf.range(n_steps):
+                ti = n_steps - 1 - t_
 
                 # compute predicted noise epsilon at this step
+                t = tf.gather(self.inference_steps, ti)
                 x0_t, epsilon_t = predict_x0_and_epsilon(X, Xn, t)
 
                 # Choose diffusion sampler
                 if ti == 0:
                     Xn = x0_t
                 else:
+                    tm1 = tf.gather(self.inference_steps, ti - 1)
                     if self.diffusion_sampler == "ddim-heun":
-                        x_tm1_pred = ddim(Xn, epsilon_t, ti, seed=members, eta=0.0)
+                        x_tm1_pred = ddim(Xn, epsilon_t, t, tm1, seed=members, eta=0.0)
 
-                        tm1 = tf.gather(list(INFERENCE_STEPS), ti - 1)
                         _, epsilon_tm1 = predict_x0_and_epsilon(X, x_tm1_pred, tm1)
 
-                        Xn = ddim_heun(Xn, epsilon_t, epsilon_tm1, ti, seed=members, eta=0.0)
+                        Xn = ddim_heun(Xn, epsilon_t, epsilon_tm1, t, tm1, seed=members, eta=0.0)
                     elif self.diffusion_sampler == "dpmpp-2m":
-                        Xn, prev_x0, prev_h = dpmpp_2m(Xn, x0_t, ti, prev_x0=prev_x0, prev_h=prev_h)
+                        Xn, prev_x0, prev_h = dpmpp_2m(Xn, x0_t, t, tm1, prev_x0=prev_x0, prev_h=prev_h)
                     elif self.diffusion_sampler == "ddim":
-                        Xn = ddim(Xn, epsilon_t, ti, seed=members, eta=0.0)
+                        Xn = ddim(Xn, epsilon_t, t, tm1, seed=members, eta=0.0)
                     else:
-                        Xn = ddpm(Xn, epsilon_t, ti, seed=members)
+                        Xn = ddpm(Xn, epsilon_t, t, tm1, seed=members)
 
             return Xn
         else:
@@ -821,6 +920,107 @@ class WeatherForecaster:
             )
             y = model.predict(X)
             return y
+
+    def predict_sda(
+        self,
+        model: ForecastModel,
+        X: tf.Tensor,
+        point_guidance: PointGuidance | None,
+        dense_guidance: list[DenseGuidance],
+        member: int = 0,
+    ) -> tf.Tensor:
+        """
+        Perform diffusion-based prediction with data assimilation guidance.
+        Args:
+            model: Diffusion model used for prediction.
+            X: Input tensor including date encoding.
+            point_guidance: Optional point observations and operator guidance.
+            dense_guidance: Dense targets and their channel mappings and tuning.
+            member (int): Ensemble member seed.
+        Returns:
+            tf.Tensor: Predicted outputs for the batch.
+        """
+        num_goes_channels = 10
+        num_output_channels = self.predicted_channels + num_goes_channels
+        nlat, nlon = self.input_shape[1], self.input_shape[2] 
+        input_shape = [self.batch_size, nlat, nlon, num_output_channels]
+
+        # Generate initial noise for the member
+        Xn = tf.random.normal(input_shape, dtype=tf.float32, seed=member)
+
+        def build_diffusion_input(
+            X_in: tf.Tensor,
+            X_noisy: tf.Tensor,
+            step_t: tf.Tensor,
+        ) -> tf.Tensor:
+            step_encoding = tf.fill(
+                tf.concat([input_shape[:-1], [1]], axis=0),
+                tf.cast(step_t / NUM_DIFFUSION_STEPS, tf.float32),
+            )
+            lead_encoding = tf.zeros_like(step_encoding, dtype=tf.float32)
+            X_out = tf.concat(
+                [
+                    X_noisy,
+                    X_in,
+                    step_encoding,
+                    lead_encoding,
+                ],
+                axis=-1, 
+            )
+            return X_out
+
+        def predict_x0_and_epsilon(
+            X_in: tf.Tensor,
+            X_noisy: tf.Tensor,
+            step_t: tf.Tensor,
+        ) -> tuple[tf.Tensor, tf.Tensor]:
+            def denoise_fn(noisy_state: tf.Tensor) -> tf.Tensor:
+                X_model = build_diffusion_input(
+                    X_in, noisy_state, step_t
+                )
+                return model.predict(X_model)
+            # Apply SDA guidance
+            x_0_pred, _ = compute_sda_posterior_guidance(
+                x_t=X_noisy,
+                denoise_fn=denoise_fn,
+                t=step_t,
+                point_guidance=point_guidance,
+                dense_guidance=dense_guidance,
+            )
+
+            eps = compute_epsilon(X_noisy, x_0_pred, step_t)
+            return x_0_pred, eps
+
+        # iterate over diffusion steps
+        n_steps = tf.shape(self.inference_steps)[0]
+        prev_x0 = None
+        prev_h = None
+        for t_ in tf.range(n_steps):
+            ti = n_steps - 1 - t_
+
+            # compute predicted noise epsilon at this step
+            t = tf.gather(self.inference_steps, ti)
+            x0_t, epsilon_t = predict_x0_and_epsilon(X, Xn, t)
+
+            # Choose diffusion sampler
+            if ti == 0:
+                Xn = x0_t
+            else:
+                tm1 = tf.gather(self.inference_steps, ti - 1)
+
+                if self.diffusion_sampler == "ddim-heun":
+                    x_tm1_pred = ddim(Xn, epsilon_t, t, tm1, seed=member, eta=0.0)
+                    _, epsilon_tm1 = predict_x0_and_epsilon(X, x_tm1_pred, tm1)
+
+                    Xn = ddim_heun(Xn, epsilon_t, epsilon_tm1, t, tm1, seed=member, eta=0.0)
+                elif self.diffusion_sampler == "dpmpp-2m":
+                    Xn, prev_x0, prev_h = dpmpp_2m(Xn, x0_t, t, tm1, prev_x0=prev_x0, prev_h=prev_h)
+                elif self.diffusion_sampler == "ddim":
+                    Xn = ddim(Xn, epsilon_t, t, tm1, seed=member, eta=0.0)
+                else:
+                    Xn = ddpm(Xn, epsilon_t, t, tm1, seed=member)
+
+        return Xn
 
     def autoregressive_rollout(self, initial_input: np.ndarray, forcing_input: np.ndarray, model: ForecastModel, 
                              target_hour: int,
@@ -1104,20 +1304,19 @@ class WeatherForecaster:
 
         return ds
     
-    def run_forecast(self, model: ForecastModel, lead_hours: int, model_input: np.ndarray, output_dir: str = "./"):
-        """Run the forecasting pipeline with per-hour streaming outputs. Requires precomputed model_input.
-
-        This function now avoids building a single multi-hour xarray Dataset and avoids bulk NetCDF/GRIB2 writes.
-        Instead, per-hour NetCDF/GRIB2 files are written during the autoregressive rollout.
-        """
+    def run_forecast(self, model: ForecastModel, lead_hours: int, model_input: np.ndarray, args, output_dir: str = "./"):
+        """Run forecasts"""
         try:
             init_datetime = self.data_loader_hrrr.get_init_datetime()
+
+            self._initialize_member_anchors()
 
             logger.info(f"Running forecast for {init_datetime} with {lead_hours} hour lead time")
             logger.info(f"Model input shape: {model_input.shape}")
             logger.info(self.metadata)
 
             # Run autoregressive forecast and write per-hour outputs to disk
+            self._compute_inference_steps(args, is_da=False)
             self.autoregressive_rollout(
                 model_input,
                 self.data_loader_gfs.get_model_input(),
@@ -1131,12 +1330,656 @@ class WeatherForecaster:
             logger.error(f"Forecast failed: {e}")
             raise
 
-def run_weather_forecast(forecaster: WeatherForecaster, model: ForecastModel, lead_hours: int, model_input: np.ndarray, output_dir: str):
+    def _load_goes_guidance(
+        self,
+        model_input: np.ndarray,
+        base_dir: str,
+        date_str: str,
+        observation_config: ObservationPipelineConfig,
+    ) -> tuple[tf.Tensor | None, tf.Tensor, tf.Tensor | float]:
+        """Load and validate prepared GOES guidance for one analysis time."""
+        num_goes_channels = 10
+        nlat, nlon = self.input_shape[1], self.input_shape[2]
+        goes_config = observation_config.get_source("goes_abi")
+        goes_variance = goes_config.default_variance or 0.2
+        goes_mask = tf.zeros_like(model_input[..., :1], dtype=tf.float32)
+
+        if not goes_config.enabled:
+            return None, goes_mask, goes_variance
+
+        goes_path = os.path.join(base_dir, date_str, "goes_abi_obs.npz")
+        if not os.path.exists(goes_path):
+            if goes_config.required:
+                raise FileNotFoundError(
+                    f"Required prepared GOES observations not found: {goes_path}"
+                )
+            logger.warning(
+                "Prepared GOES observations not found at %s; continuing "
+                "without dense GOES guidance.",
+                goes_path,
+            )
+            return None, goes_mask, goes_variance
+
+        goes_observations = DenseObservationSet.load_npz(goes_path)
+        expected_bands = list(range(7, 17))
+        if not goes_observations.metadata.normalized:
+            raise ValueError(
+                "Prepared GOES values must be in normalized model space."
+            )
+        if goes_observations.metadata.attributes.get("bands") != expected_bands:
+            raise ValueError(
+                "Prepared GOES channels must be ordered as ABI bands 7-16."
+            )
+
+        expected_goes_shape = (
+            model_input.shape[0],
+            nlat,
+            nlon,
+            num_goes_channels,
+        )
+        if goes_observations.values.shape != expected_goes_shape:
+            raise ValueError(
+                f"Prepared GOES values have shape {goes_observations.values.shape}; "
+                f"expected {expected_goes_shape}."
+            )
+
+        raw_x_g = tf.convert_to_tensor(
+            goes_observations.values, dtype=tf.float32
+        )
+        goes_valid_mask = tf.convert_to_tensor(
+            goes_observations.valid_mask, dtype=tf.bool
+        )
+        if goes_valid_mask.shape[-1] != 1:
+            raise ValueError(
+                "Prepared GOES valid_mask must have one shared channel."
+            )
+
+        # Invalid regridded pixels must not introduce NaNs into the prior.
+        x_goes = tf.where(goes_valid_mask, raw_x_g, tf.zeros_like(raw_x_g))
+        # Band 7 is the first channel in the configured GOES stack.
+        goes_mask = tf.cast(
+            tf.logical_and(goes_valid_mask, raw_x_g[..., :1] > 0.5),
+            tf.float32,
+        )
+        goes_variance = tf.convert_to_tensor(
+            goes_observations.variances, dtype=tf.float32
+        )
+        logger.info(
+            "Loaded GOES guidance from %s using scan %s.",
+            goes_path,
+            goes_observations.metadata.observation_time,
+        )
+        return x_goes, goes_mask, goes_variance
+
+    def _load_dense_state_guidance(
+        self,
+        model_input: np.ndarray,
+        base_dir: str,
+        date_str: str,
+        observation_config: ObservationPipelineConfig,
+        *,
+        source_id: str,
+        source_type: str,
+        variable: str,
+    ) -> tuple[
+        tf.Tensor | None,
+        tf.Tensor,
+        tf.Tensor | float,
+        int | None,
+    ]:
+        """Load one dense source that targets an existing surface-state channel."""
+        mrms_mask = tf.zeros_like(model_input[..., :1], dtype=tf.bool)
+        mrms_variance: tf.Tensor | float = 0.1
+        try:
+            mrms_config = observation_config.get_source(source_id)
+        except KeyError:
+            return None, mrms_mask, mrms_variance, None
+        mrms_variance = mrms_config.default_variance or mrms_variance
+        if not mrms_config.enabled:
+            return None, mrms_mask, mrms_variance, None
+        if (
+            mrms_config.source_type != source_type
+            or mrms_config.representation is not ObservationKind.DENSE
+        ):
+            raise ValueError(
+                f"The {source_id} source must use source_type={source_type!r} "
+                "and the dense representation."
+            )
+
+        mrms_path = os.path.join(base_dir, date_str, f"{source_id}_obs.npz")
+        if not os.path.exists(mrms_path):
+            if mrms_config.required:
+                raise FileNotFoundError(
+                    f"Required prepared {source_id} observations not found: {mrms_path}"
+                )
+            logger.warning(
+                "Prepared %s observations not found at %s; continuing "
+                "without dense guidance.",
+                source_id,
+                mrms_path,
+            )
+            return None, mrms_mask, mrms_variance, None
+
+        observations = DenseObservationSet.load_npz(mrms_path)
+        if not observations.metadata.normalized:
+            raise ValueError(
+                f"Prepared {source_id} values must be in normalized model space."
+            )
+        if observations.metadata.attributes.get("variable") != variable:
+            raise ValueError(
+                f"Prepared {source_id} must contain the normalized {variable} field."
+            )
+        nlat, nlon = self.input_shape[1], self.input_shape[2]
+        if observations.values.ndim != 4 or observations.values.shape[1:] != (
+            nlat,
+            nlon,
+            1,
+        ):
+            raise ValueError(
+                f"Prepared {source_id} values have shape {observations.values.shape}; "
+                f"expected (batch, {nlat}, {nlon}, 1)."
+            )
+
+        model_batch = int(model_input.shape[0])
+        values = observations.values
+        if values.shape[0] == 1 and model_batch > 1:
+            values = np.broadcast_to(values, (model_batch, *values.shape[1:]))
+        elif values.shape[0] != model_batch:
+            raise ValueError(
+                f"Prepared {source_id} batch size {values.shape[0]} does not match "
+                f"model batch size {model_batch}."
+            )
+        sfc_vars = list(self.metadata["sfc_vars"])
+        if variable not in sfc_vars:
+            raise ValueError(
+                f"The forecast model does not contain an {variable} surface channel."
+            )
+        level_count = len(self.metadata["levels"])
+        variable_index = (
+            len(self.metadata["pl_vars"]) * level_count
+            + sfc_vars.index(variable)
+        )
+        valid_mask = np.broadcast_to(observations.valid_mask, values.shape)
+        valid_mask = valid_mask & np.isfinite(values)
+        valid_count = int(np.count_nonzero(valid_mask))
+        if valid_count == 0:
+            logger.warning(
+                "Prepared %s archive contains no valid observations.", source_id
+            )
+            return None, mrms_mask, mrms_variance, None
+
+        broadcast_variances = np.broadcast_to(observations.variances, values.shape)
+        valid_variances = broadcast_variances[valid_mask]
+        if not np.all(np.isfinite(valid_variances)) or np.any(valid_variances <= 0.0):
+            raise ValueError(
+                f"Prepared {source_id} variances must be finite and positive at valid cells."
+            )
+        values = np.clip(
+            values,
+            self.channel_mins[variable_index],
+            self.channel_maxs[variable_index],
+        ).astype(np.float32)
+        logger.info(
+            "Loaded %d valid dense %s %s cells from %s (observation time %s).",
+            valid_count,
+            source_id,
+            variable,
+            mrms_path,
+            observations.metadata.observation_time,
+        )
+        return (
+            tf.convert_to_tensor(values, dtype=tf.float32),
+            tf.convert_to_tensor(valid_mask, dtype=tf.bool),
+            tf.convert_to_tensor(broadcast_variances, dtype=tf.float32),
+            variable_index,
+        )
+
+    def _load_mrms_guidance(
+        self,
+        model_input: np.ndarray,
+        base_dir: str,
+        date_str: str,
+        observation_config: ObservationPipelineConfig,
+    ) -> tuple[tf.Tensor | None, tf.Tensor, tf.Tensor | float, int | None]:
+        """Load dense reflectivity guidance for the existing REFC channel."""
+        return self._load_dense_state_guidance(
+            model_input,
+            base_dir,
+            date_str,
+            observation_config,
+            source_id="mrms",
+            source_type="mrms",
+            variable="REFC",
+        )
+
+    def _load_mrms_qpe_guidance(
+        self,
+        model_input: np.ndarray,
+        base_dir: str,
+        date_str: str,
+        observation_config: ObservationPipelineConfig,
+    ) -> tuple[tf.Tensor | None, tf.Tensor, tf.Tensor | float, int | None]:
+        """Load dense one-hour QPE guidance for the existing APCP channel."""
+        return self._load_dense_state_guidance(
+            model_input,
+            base_dir,
+            date_str,
+            observation_config,
+            source_id="mrms_qpe",
+            source_type="mrms_qpe",
+            variable="APCP",
+        )
+
+    def run_data_assimilation(self, model: ForecastModel, model_input: np.ndarray, args):
+        """Run data assimilation."""
+        try:
+            nlat, nlon = self.input_shape[1], self.input_shape[2]
+            init_datetime, init_year, init_month, init_day, init_hh = utils.validate_datetime(args.inittime)
+            date_str = f"{init_year}{init_month}{init_day}/{init_hh}"
+            observation_config = ObservationPipelineConfig.load_json(
+                args.obs_config
+            )
+
+            # turn off jit
+            tf.config.optimizer.set_jit(False)
+
+            # Construct date encoding tensor
+            date_encoding = self.date_encoding_tensor(init_datetime, 0)
+
+            # load dense GOES observations
+            num_goes_channels = 10
+            x_goes, goes_mask, goes_variance = self._load_goes_guidance(
+                model_input=model_input,
+                base_dir=args.base_dir,
+                date_str=date_str,
+                observation_config=observation_config,
+            )
+
+            # load dense MRMS observations
+            x_mrms, mrms_mask, mrms_variance, mrms_channel_index = self._load_mrms_guidance(
+                model_input=model_input,
+                base_dir=args.base_dir,
+                date_str=date_str,
+                observation_config=observation_config,
+            )
+            x_mrms_qpe, mrms_qpe_mask, mrms_qpe_variance, mrms_qpe_channel_index = self._load_mrms_qpe_guidance(
+                model_input=model_input,
+                base_dir=args.base_dir,
+                date_str=date_str,
+                observation_config=observation_config,
+            )
+
+            # Downsample static channels and concatenate with date encoding
+            start = 2 * self.predicted_channels + self.gfs_channels
+            static_tensor = tf.convert_to_tensor(
+                model_input[:, :, :, start:start + self.static_channels], dtype=tf.float32)
+            X_static = tf.concat([static_tensor, goes_mask, date_encoding], axis=-1)
+
+            # Extract the normalized background forecast state from model_input
+            # and downsample it to the SDA grid.
+            x_bck = tf.convert_to_tensor(
+                model_input[:, :, :, :self.predicted_channels], dtype=tf.float32)
+
+            # clip input to range
+            x_bck = tf.clip_by_value(
+                x_bck,
+                self.channel_mins[:x_bck.shape[-1]],
+                self.channel_maxs[:x_bck.shape[-1]]
+            )
+
+            # Load every enabled canonical point source. Each archive carries
+            # aligned locations, normalized values, and per-observation variances.
+            point_paths = []
+            station_location_sets = []
+            observation_sets = []
+            observation_variance_sets = []
+            expected_analysis_time = init_datetime.replace(tzinfo=timezone.utc)
+            model_batch = int(model_input.shape[0])
+            for source in observation_config.enabled_sources:
+                if source.representation is not ObservationKind.POINT:
+                    continue
+                point_path = os.path.join(
+                    args.base_dir,
+                    date_str,
+                    f"{source.source_id}_obs.npz",
+                )
+                if not os.path.exists(point_path):
+                    if not source.required:
+                        logger.warning(
+                            "Skipping optional observation source %s because "
+                            "its prepared archive is missing.",
+                            source.source_id,
+                        )
+                        continue
+                    raise FileNotFoundError(
+                        f"Required point-observation archive is missing for "
+                        f"{source.source_id!r}: {point_path}"
+                    )
+
+                observations = PointObservationSet.load_npz(point_path)
+                if observations.metadata.source_id != source.source_id:
+                    raise ValueError(
+                        f"Point archive {point_path} declares source_id "
+                        f"{observations.metadata.source_id!r}; expected "
+                        f"{source.source_id!r}."
+                    )
+                if observations.metadata.analysis_time != expected_analysis_time:
+                    raise ValueError(
+                        f"Point archive {point_path} targets analysis time "
+                        f"{observations.metadata.analysis_time}; expected "
+                        f"{expected_analysis_time}."
+                    )
+                if not observations.metadata.normalized:
+                    raise ValueError(
+                        f"Point archive {point_path} must contain normalized values."
+                    )
+                invalid_channels = [
+                    channel
+                    for channel in observations.channels
+                    if channel >= self.predicted_channels
+                ]
+                if invalid_channels:
+                    raise ValueError(
+                        f"Point archive {point_path} contains channels outside "
+                        f"the forecast state: {invalid_channels}."
+                    )
+
+                station_groups = {
+                    str(channel): [
+                        tuple(float(value) for value in location)
+                        for location in observations.locations[channel]
+                    ]
+                    for channel in observations.channels
+                }
+                locations_per_var = {
+                    channel: str(channel) for channel in observations.channels
+                }
+                source_values = {}
+                source_variances = {}
+                for channel in observations.channels:
+                    values = observations.values[channel]
+                    variances = observations.variances[channel]
+                    if values.shape[0] == 1 and model_batch > 1:
+                        values = np.broadcast_to(
+                            values, (model_batch, values.shape[1])
+                        ).copy()
+                        variances = np.broadcast_to(
+                            variances, values.shape
+                        ).copy()
+                    elif values.shape[0] != model_batch:
+                        raise ValueError(
+                            f"Point archive {point_path} has batch size "
+                            f"{values.shape[0]}; expected {model_batch}."
+                        )
+                    source_values[channel] = values
+                    source_variances[channel] = variances
+
+                point_paths.append(point_path)
+                station_location_sets.append((station_groups, locations_per_var))
+                observation_sets.append(source_values)
+                observation_variance_sets.append(source_variances)
+            has_obs = bool(point_paths)
+
+            # Load and merge station locations and observation data, or create pseudo-observations 
+            # if no real data is available.
+            if has_obs:
+                logger.info(
+                    "Loading and merging canonical point observations from %s",
+                    point_paths,
+                )
+                station_groups, station_locations_per_var = (
+                    merge_real_station_locations(station_location_sets)
+                )
+                observation_data = merge_real_observation_data(observation_sets)
+                observation_variances_per_var = merge_real_observation_data(
+                    observation_variance_sets
+                )
+
+                # clip observations to valid range
+                y_obs = []
+                for variable_index in sorted(observation_data):
+                    values = observation_data[variable_index]
+                    if variable_index < self.predicted_channels:
+                        values = np.clip(
+                            values,
+                            self.channel_mins[variable_index],
+                            self.channel_maxs[variable_index],
+                        )
+                    y_obs.append(values)
+            else:
+                logger.warning(f"No point observations available.")
+                if False:
+                    logger.warning(f"Using subsampled forecast as pseudo-observations.")
+                    station_groups, station_locations_per_var = create_pseudo_station_locations(
+                        lat_size=nlat,
+                        lon_size=nlon,
+                        subsampling_factor=args.subsampling_factor,
+                        layout=args.station_layout,
+                        operator_type=args.obs_operator,
+                        random_seed=args.obs_random_seed,
+                        num_variables=self.predicted_channels,
+                        level_size=len(self.metadata['levels']) + 1,
+                        num_3d_fields=len(self.metadata['pl_vars']),
+                        num_2d_fields=len(self.metadata['sfc_vars']),
+                    )
+                else:
+                    logger.warning(f"Using background forecast as guidance.")
+                    y_obs, station_groups, station_locations_per_var = None, {}, {}
+
+            # Build observation operator and its adjoint for SDA guidance
+            num_sda_channels = self.predicted_channels + num_goes_channels
+            H, H_adjoint = build_observation_operator(
+                args=args,
+                station_groups=station_groups,
+                station_locations_per_var=station_locations_per_var,
+                lat_size=nlat,
+                lon_size=nlon,
+                num_variables=num_sda_channels,
+                level_size=len(self.metadata['levels']) + 1,
+                num_3d_fields=len(self.metadata['pl_vars']),
+                num_2d_fields=(
+                    len(self.metadata['sfc_vars']) + num_goes_channels
+                ),
+            )
+
+            # Compute pseudo observations
+            if not has_obs and H is not None:
+                # The pseudo operator currently selects weather channels only,
+                # but H validates the complete joint-state shape.
+                pseudo_state = tf.concat(
+                    [
+                        x_bck,
+                        tf.zeros_like(x_bck[..., :num_goes_channels]),
+                    ],
+                    axis=-1,
+                )
+                y_obs = H(pseudo_state)
+                x_bck = None
+
+            # Use merged, source-specific variances for real observations.
+            R_obs = (
+                [
+                    tf.convert_to_tensor(
+                        observation_variances_per_var[variable_index],
+                        dtype=tf.float32,
+                    )
+                    for variable_index in sorted(observation_data)
+                ]
+                if has_obs
+                else 0.1
+            )
+
+            # Reduce observation guidance in areas where observation stencils overlap.
+            guidance_scale = 1.0
+            if H is not None and H_adjoint is not None:
+                observation_density = compute_observation_density_factors(
+                    H, H_adjoint
+                )
+                base_guidance_scales = [
+                    tf.cast(guidance_scale, tf.float32)
+                ] * len(observation_density)
+                guidance_scale = [
+                    scale / density
+                    for scale, density in zip(
+                        base_guidance_scales, observation_density
+                    )
+                ]
+
+            # Increase background guidance smoothly as effective observation
+            # counts decrease. Summing the inverse-density station scales
+            # discounts observations whose operator stencils overlap.
+            effective_observation_counts = np.zeros(
+                num_sda_channels, dtype=np.float32
+            )
+            if H is not None and H_adjoint is not None:
+                for variable_index, station_scales in zip(
+                    H.metadata.selected_variables, guidance_scale
+                ):
+                    effective_observation_counts[int(variable_index)] = float(
+                        tf.reduce_sum(station_scales).numpy()
+                    )
+
+            background_observation_counts = effective_observation_counts[
+                :self.predicted_channels
+            ]
+            positive_effective_counts = background_observation_counts[
+                background_observation_counts > 0.0
+            ]
+            reference_observation_count = (
+                float(np.median(positive_effective_counts))
+                if positive_effective_counts.size
+                else 1.0
+            )
+            minimum_background_scale = 0.05
+            maximum_background_scale = 2.5 * minimum_background_scale
+            background_guidance_scale = (
+                minimum_background_scale
+                + (maximum_background_scale - minimum_background_scale)
+                * reference_observation_count
+                / (
+                    background_observation_counts
+                    + reference_observation_count
+                )
+            ).astype(np.float32)
+
+            if mrms_channel_index is not None:
+                background_guidance_scale[mrms_channel_index] = minimum_background_scale
+            if mrms_qpe_channel_index is not None:
+                background_guidance_scale[mrms_qpe_channel_index] = minimum_background_scale
+
+            background_guidance_scale = tf.convert_to_tensor(
+                background_guidance_scale, dtype=tf.float32
+            )
+            logger.info(
+                "Background guidance uses density-adjusted observation counts "
+                "with reference count %.1f and scale range %.3f-%.3f.",
+                reference_observation_count,
+                float(tf.reduce_min(background_guidance_scale).numpy()),
+                float(tf.reduce_max(background_guidance_scale).numpy()),
+            )
+
+            point_guidance = (
+                PointGuidance(
+                    observations=y_obs,
+                    operator=H,
+                    adjoint=H_adjoint,
+                    variance=R_obs,
+                    gamma=0.01,
+                    guidance_scale=guidance_scale,
+                )
+                if y_obs is not None
+                else None
+            )
+
+            dense_guidance = []
+            if x_bck is not None:
+                dense_guidance.append(
+                    DenseGuidance(
+                        target=x_bck,
+                        channel_indices=tuple(range(self.predicted_channels)),
+                        variance=0.3,
+                        gamma=0.03,
+                        guidance_scale=background_guidance_scale,
+                    )
+                )
+            if x_goes is not None:
+                dense_guidance.append(
+                    DenseGuidance(
+                        target=x_goes,
+                        channel_indices=tuple(
+                            range(self.predicted_channels, num_sda_channels)
+                        ),
+                        variance=goes_variance,
+                        gamma=0.02,
+                        guidance_scale=0.1,
+                        mask=goes_mask,
+                    )
+                )
+            if x_mrms is not None:
+                dense_guidance.append(
+                    DenseGuidance(
+                        target=x_mrms,
+                        channel_indices=(mrms_channel_index,),
+                        variance=mrms_variance,
+                        gamma=0.02,
+                        guidance_scale=0.1,
+                        mask=mrms_mask,
+                    )
+                )
+            if x_mrms_qpe is not None:
+                dense_guidance.append(
+                    DenseGuidance(
+                        target=x_mrms_qpe,
+                        channel_indices=(mrms_qpe_channel_index,),
+                        variance=mrms_qpe_variance,
+                        gamma=0.02,
+                        guidance_scale=0.1,
+                        mask=mrms_qpe_mask,
+                    )
+                )
+
+            # Call SDA model and then change the model_input to the SDA output
+            self._compute_inference_steps(args, is_da=True)
+
+            logger.info("Running data assimilation using SDA model...")
+            y_analyses = self.predict_sda(
+                model,
+                X_static,
+                point_guidance=point_guidance,
+                dense_guidance=dense_guidance,
+                member=0,
+            )
+            analysis_state = tf.clip_by_value(
+                y_analyses[..., :self.predicted_channels],
+                self.channel_mins[:self.predicted_channels],
+                self.channel_maxs[:self.predicted_channels],
+            )
+            logger.info("Data assimilation completed, updating model input with SDA analyses...")
+            model_input[:, :, :, :self.predicted_channels] = analysis_state.numpy()
+
+            logger.info("Data assimilation completed successfully")
+
+            # turn jit back on
+            tf.config.optimizer.set_jit(True)
+
+        except Exception as e:
+            logger.error(f"Data assimilation failed : {e}")
+            raise
+
+def run_weather_forecast(forecaster: WeatherForecaster, model: ForecastModel, lead_hours: int, model_input: np.ndarray, args, output_dir: str):
     """Run forecast for a single member. Requires precomputed model_input."""
     try:
-        forecaster.run_forecast(model, lead_hours, model_input, output_dir)
+        forecaster.run_forecast(model, lead_hours, model_input, args, output_dir)
     except Exception as e:
         logger.error(f"Forecast failed : {e}")
+        raise
+
+def run_data_assimilation(forecaster: WeatherForecaster, model: ForecastModel, model_input: np.ndarray, args):
+    """Run data assimilation."""
+    try:
+        forecaster.run_data_assimilation(model, model_input, args)
+    except Exception as e:
+        logger.error(f"Data assimilation failed : {e}")
         raise
 
 
@@ -1147,6 +1990,7 @@ def parse_arguments():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     
+    # Arguments for forecast model
     parser.add_argument("model_path", help="Path to the trained model")
     parser.add_argument('inittime', help='Forecast initialization time in format YYYY-MM-DDTHH (e.g., "2024-05-06T23")')
     parser.add_argument("lead_hours", type=int, help="Lead time in hours")
@@ -1154,6 +1998,10 @@ def parse_arguments():
     parser.add_argument("--members", nargs='+', required=True, help="List of ensemble member IDs (e.g., 0 1 2 or 0,1,2)")
     parser.add_argument("--batch_size", type=int, default=1, help="Batch size for model inference")
     parser.add_argument("--no_diffusion", default=False, action="store_true", help="Turn off diffusion")
+    parser.add_argument("--run_da", default=False, action="store_true",
+                        help="Run data assimilation before forecasting")
+    parser.add_argument("--sda_model_path", default=None,
+                        help="Path to the Score-based DA model; required with --run_da")
     parser.add_argument("--base_dir", default="./", help="Base directory for input preprocessed files")
     parser.add_argument("--output_dir", default="./", help="Output directory for forecast files")
     parser.add_argument("--log_level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -1162,8 +2010,36 @@ def parse_arguments():
                         help="Nudge factor toward PMM mean for member outputs (0..1)")
     parser.add_argument("--noise_rho", type=float, default=0.9,
                         help="Noise blend/correlation parameter (0..1)")
-    
-    return parser.parse_args()
+    parser.add_argument("--no_nudging", default=False, action="store_true",
+                        help="Disable nudging (member perturbation toward consensus)")
+    parser.add_argument("--forecast_inference_steps", dest="forecast_inference_steps", required=False, type=int, default=25,
+                        help="Number of diffusion inference steps for forecasts (default: 25).")
+
+    # Add arguments for observation operator and station layout
+    parser.add_argument("--obs_operator", dest="obs_operator", type=str, choices=["index", "interp", "neighborhood"], default="neighborhood",
+                        help="Observation operator type for SDA guidance.")
+    parser.add_argument("--station_layout", dest="station_layout", type=str, choices=["uniform", "random"], default="uniform",
+                        help="Station layout strategy used to build observation locations.")
+    parser.add_argument("--subsampling_factor", dest="subsampling_factor", type=int, default=8,
+                        help="Subsampling factor controlling station density.")
+    parser.add_argument("--obs_random_seed", dest="obs_random_seed", type=int, default=42,
+                        help="Random seed used when station-layout=random.")
+    parser.add_argument("--interp_order", dest="interp_order", type=int, default=1,
+                        help="Interpolation order for interp operator: 1=bilinear, 2=biquadratic, 3=bicubic.")
+    parser.add_argument("--neighborhood_window_size", dest="neighborhood_window_size", type=int, default=None,
+                        help="Neighborhood window size (odd integer). If unset, derived from subsampling factor.")
+    parser.add_argument("--neighborhood_kernel", dest="neighborhood_kernel", type=str, choices=["uniform", "gaussian"], default="uniform",
+                        help="Neighborhood kernel type.")
+    parser.add_argument("--neighborhood_sigma", dest="neighborhood_sigma", type=float, default=None,
+                        help="Gaussian sigma for neighborhood kernel; ignored for uniform kernel.")
+    parser.add_argument("--da_inference_steps", dest="da_inference_steps", required=False, type=int, default=100,
+                        help="Number of diffusion inference steps for data assimilation (default: 100).")
+    parser.add_argument("--obs_config", default=str(DEFAULT_OBSERVATION_CONFIG),
+                        help="Observation pipeline configuration JSON.")
+    args = parser.parse_args()
+    if args.run_da and not args.sda_model_path:
+        parser.error("--sda_model_path is required when --run_da is set.")
+    return args
 
 
 def main():
@@ -1197,12 +2073,12 @@ def main():
         gfs_preprocessed_file = f"{args.base_dir}/{date_str}/gfs_{filedate_str}.npz"
         data_loader_hrrr = PreprocessedDataLoader(hrrr_preprocessed_file)
         data_loader_gfs = PreprocessedDataLoader(gfs_preprocessed_file)
-        model = ForecastModel(args.model_path)
 
         # Precompute model_input ONCE
         model_input_hrrr = data_loader_hrrr.get_model_input()
         model_input_gfs = data_loader_gfs.get_model_input()
 
+        # Compute channel counts for input tensor construction
         pl_vars = data_loader_hrrr.metadata["pl_vars"]
         sfc_vars = data_loader_hrrr.metadata["sfc_vars"]
         levels = data_loader_hrrr.metadata["levels"]
@@ -1210,6 +2086,10 @@ def main():
         gfs_channels = model_input_gfs.shape[-1]
         static_channels = max(model_input_hrrr.shape[-1] - predicted_channels, 0)
 
+        # Setup TensorFlow environment
+        ForecastModel.setup_tf_environment()
+
+        # Construct additional channels for date, lead time, and step
         nlat = model_input_hrrr.shape[1]
         nlon = model_input_hrrr.shape[2]
         date_channel = np.ones((1, nlat, nlon, 7), dtype=model_input_hrrr.dtype)
@@ -1243,6 +2123,7 @@ def main():
                 axis=-1
             )
         
+        # Create WeatherForecaster instance with preloaded data and model
         forecaster = WeatherForecaster(data_loader_hrrr, data_loader_gfs,
                                         args.num_members, members,
                                         args.batch_size, not args.no_diffusion,
@@ -1252,9 +2133,35 @@ def main():
                                         static_channels=static_channels,
                                         pmm_alpha=args.pmm_alpha,
                                         noise_rho=args.noise_rho)
-        run_weather_forecast(
-            forecaster, model, args.lead_hours, model_input, args.output_dir
-        )
+        
+        # Run data assimilation
+        if args.run_da:
+            tf.keras.mixed_precision.set_global_policy("mixed_bfloat16")
+            sda_model = ForecastModel()
+            sda_model.load_model(args.sda_model_path)
+
+            run_data_assimilation(
+                forecaster, sda_model, model_input, args
+            )
+
+            sda_model.unload_model()
+            tf.keras.mixed_precision.set_global_policy("float32")
+        else:
+            logger.info("Skipping DA.")
+
+        # Run forecast with the main model
+        if True:
+            model = ForecastModel()
+            model.load_model(args.model_path)
+
+            run_weather_forecast(
+                forecaster, model, args.lead_hours, model_input, args, args.output_dir
+            )
+
+            model.unload_model()
+        else:
+            logger.info("Skipping forecast.")
+
         logger.info(f"All forecasts complete.")
         
     except Exception as e:

@@ -25,6 +25,7 @@ DATAROOT=@[DATAROOT]
 ENVMODE=@[ENVMODE]
 N_ENSEMBLES=@[N_ENSEMBLES]
 N_GPUS=@[N_GPUS]
+RUNDA="@[RUNDA]"
 
 export NETCDF2GRIB_SECTION3=@[NETCDF2GRIB_SECTION3]
 export WGRIB2=@[WGRIB2]
@@ -57,7 +58,13 @@ if (( start > end )); then
 fi
 MEMBER_RANGE="${start}-${end}"
 
-echo "In fcst, INIT_TIME=${INIT_TIME}, LEAD_HOUR=${LEAD_HOUR}, TASK_ID=${TASK_ID}, MEMBER_RANGE=${MEMBER_RANGE}, base_dir=${DATAROOT}"
+DA_ARGS=()
+if [ "$RUNDA" == "YES" ]; then
+    DA_ARGS+=(--run_da --sda_model_path "$PACKAGEROOT/net-diffusion/model_da.keras")
+fi
+
+echo "In fcst, INIT_TIME=${INIT_TIME}, LEAD_HOUR=${LEAD_HOUR}, TASK_ID=${TASK_ID}, MEMBER_RANGE=${MEMBER_RANGE}, base_dir=${DATAROOT}, run_da=${RUNDA}"
 
 python ${PACKAGEROOT}/src/fcst.py $PACKAGEROOT/net-diffusion/model.keras ${INIT_TIME} ${LEAD_HOUR} \
-    --num_members ${N_ENSEMBLES} --members ${MEMBER_RANGE} --base_dir ${DATAROOT} --output_dir ${DATAROOT}
+    --num_members ${N_ENSEMBLES} --members ${MEMBER_RANGE} --base_dir ${DATAROOT} --output_dir ${DATAROOT} \
+    "${DA_ARGS[@]}"

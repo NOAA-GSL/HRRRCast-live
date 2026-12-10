@@ -1,0 +1,259 @@
+"""Shared grid loading, coordinate transforms, and dense regridding utilities."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+_EARTH_RADIUS_KM = 6371.0088
+_HRRR_STANDARD_PARALLEL_DEGREES = 38.5
+_HRRR_CENTRAL_LONGITUDE_DEGREES = -97.5
+_HRRR_LATITUDE_OF_ORIGIN_DEGREES = 38.5
+
+
+def load_hrrr_grid(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """Load the HRRR latitude/longitude grid from GRIB2 or an NPZ archive."""
+    path = Path(path)
+    if path.suffix.lower() == ".npz":
+        with np.load(path, allow_pickle=False) as archive:
+            if "lats" not in archive or "lons" not in archive:
+                raise ValueError("HRRR grid NPZ must contain 'lats' and 'lons'.")
+            latitudes = np.asarray(archive["lats"], dtype=np.float32)
+            longitudes = np.asarray(archive["lons"], dtype=np.float32)
+    else:
+        try:
+            import pygrib
+        except ImportError as exc:
+            raise ImportError(
+                "Loading an HRRR GRIB grid requires the 'pygrib' package."
+            ) from exc
+        messages = pygrib.open(str(path))
+        try:
+            latitudes, longitudes = messages[1].latlons()
+        finally:
+            messages.close()
+        latitudes = np.asarray(latitudes, dtype=np.float32)
+        longitudes = np.asarray(longitudes, dtype=np.float32)
+
+    _validate_grid(latitudes, longitudes, "HRRR")
+    if not np.all(np.isfinite(latitudes)) or not np.all(np.isfinite(longitudes)):
+        raise ValueError("HRRR latitude/longitude grids must be finite.")
+    return latitudes, longitudes
+
+
+def match_longitude_convention(
+    source_longitudes: np.ndarray,
+    target_longitudes: np.ndarray,
+) -> np.ndarray:
+    """Express source longitudes in the target grid's longitude convention."""
+    source_longitudes = np.asarray(source_longitudes, dtype=np.float32)
+    target_longitudes = np.asarray(target_longitudes, dtype=np.float32)
+    finite_target = target_longitudes[np.isfinite(target_longitudes)]
+    if finite_target.size == 0:
+        raise ValueError("Target longitude grid contains no finite coordinates.")
+    if np.nanmin(finite_target) >= 0.0 and np.nanmax(finite_target) > 180.0:
+        return np.mod(source_longitudes, np.float32(360.0)).astype(np.float32)
+    return (
+        np.mod(source_longitudes + np.float32(180.0), np.float32(360.0))
+        - np.float32(180.0)
+    ).astype(np.float32)
+
+
+def _validate_grid(
+    latitudes: np.ndarray,
+    longitudes: np.ndarray,
+    name: str,
+) -> None:
+    if latitudes.ndim != 2 or longitudes.shape != latitudes.shape:
+        raise ValueError(
+            f"{name} latitude/longitude grids must be matching rank-2 arrays."
+        )
+
+
+def _hrrr_lambert_coordinates(
+    latitudes: np.ndarray,
+    longitudes: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project geographic coordinates onto HRRR's spherical Lambert plane."""
+    latitude_radians = np.deg2rad(np.asarray(latitudes, dtype=np.float64))
+    longitude_delta = np.deg2rad(
+        (
+            np.asarray(longitudes, dtype=np.float64)
+            - _HRRR_CENTRAL_LONGITUDE_DEGREES
+            + 180.0
+        )
+        % 360.0
+        - 180.0
+    )
+    standard_parallel = np.deg2rad(_HRRR_STANDARD_PARALLEL_DEGREES)
+    latitude_of_origin = np.deg2rad(_HRRR_LATITUDE_OF_ORIGIN_DEGREES)
+    cone_constant = np.sin(standard_parallel)
+    scale_constant = (
+        np.cos(standard_parallel)
+        * np.tan(np.pi / 4.0 + standard_parallel / 2.0) ** cone_constant
+        / cone_constant
+    )
+    radius = (
+        _EARTH_RADIUS_KM
+        * scale_constant
+        / np.tan(np.pi / 4.0 + latitude_radians / 2.0) ** cone_constant
+    )
+    origin_radius = (
+        _EARTH_RADIUS_KM
+        * scale_constant
+        / np.tan(np.pi / 4.0 + latitude_of_origin / 2.0) ** cone_constant
+    )
+    angle = cone_constant * longitude_delta
+    return radius * np.sin(angle), origin_radius - radius * np.cos(angle)
+
+
+def lat_lon_to_hrrr_fractional_coordinates(
+    latitudes: np.ndarray,
+    longitudes: np.ndarray,
+    hrrr_latitudes: np.ndarray,
+    hrrr_longitudes: np.ndarray,
+    *,
+    boundary_tolerance: float = 1e-3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return fractional HRRR ``(y, x)`` coordinates and an in-domain mask."""
+    latitudes = np.asarray(latitudes, dtype=np.float64)
+    longitudes = np.asarray(longitudes, dtype=np.float64)
+    if latitudes.shape != longitudes.shape or latitudes.ndim != 1:
+        raise ValueError("Point latitude/longitude arrays must be matching rank-1 arrays.")
+    if not np.all(np.isfinite(latitudes)) or not np.all(np.isfinite(longitudes)):
+        raise ValueError("Point latitude/longitude arrays must be finite.")
+    if not np.isfinite(boundary_tolerance) or boundary_tolerance < 0.0:
+        raise ValueError("boundary_tolerance must be finite and non-negative.")
+
+    hrrr_latitudes = np.asarray(hrrr_latitudes)
+    hrrr_longitudes = np.asarray(hrrr_longitudes)
+    _validate_grid(hrrr_latitudes, hrrr_longitudes, "HRRR")
+    if not np.all(np.isfinite(hrrr_latitudes)) or not np.all(
+        np.isfinite(hrrr_longitudes)
+    ):
+        raise ValueError("HRRR latitude/longitude grids must be finite.")
+
+    center_y = hrrr_latitudes.shape[0] // 2
+    center_x = hrrr_latitudes.shape[1] // 2
+    x_axis, _ = _hrrr_lambert_coordinates(
+        hrrr_latitudes[center_y, :], hrrr_longitudes[center_y, :]
+    )
+    _, y_axis = _hrrr_lambert_coordinates(
+        hrrr_latitudes[:, center_x], hrrr_longitudes[:, center_x]
+    )
+    x_spacing = float(np.median(np.diff(x_axis)))
+    y_spacing = float(np.median(np.diff(y_axis)))
+    if (
+        not np.isfinite(x_spacing)
+        or not np.isfinite(y_spacing)
+        or x_spacing <= 0.0
+        or y_spacing <= 0.0
+    ):
+        raise ValueError("HRRR grid must increase in projected x and y.")
+    if not np.allclose(np.diff(x_axis), x_spacing, rtol=1e-3, atol=1e-6):
+        raise ValueError("HRRR projected x coordinates are not regularly spaced.")
+    if not np.allclose(np.diff(y_axis), y_spacing, rtol=1e-3, atol=1e-6):
+        raise ValueError("HRRR projected y coordinates are not regularly spaced.")
+
+    point_x, point_y = _hrrr_lambert_coordinates(latitudes, longitudes)
+    fractional_x = (point_x - x_axis[0]) / x_spacing
+    fractional_y = (point_y - y_axis[0]) / y_spacing
+    coordinates = np.column_stack((fractional_y, fractional_x))
+    in_domain = (
+        (fractional_y >= -boundary_tolerance)
+        & (fractional_y <= hrrr_latitudes.shape[0] - 1 + boundary_tolerance)
+        & (fractional_x >= -boundary_tolerance)
+        & (fractional_x <= hrrr_latitudes.shape[1] - 1 + boundary_tolerance)
+    )
+    coordinates[:, 0] = np.clip(
+        coordinates[:, 0], 0.0, hrrr_latitudes.shape[0] - 1
+    )
+    coordinates[:, 1] = np.clip(
+        coordinates[:, 1], 0.0, hrrr_latitudes.shape[1] - 1
+    )
+    return coordinates.astype(np.float32), in_domain
+
+
+def make_xesmf_regridder(
+    source_latitudes: np.ndarray,
+    source_longitudes: np.ndarray,
+    target_latitudes: np.ndarray,
+    target_longitudes: np.ndarray,
+    *,
+    method: str,
+    weights_path: str | Path,
+) -> Any:
+    """Create a reusable xESMF regridder between two curvilinear grids."""
+    try:
+        import xarray as xr
+        import xesmf as xe
+    except ImportError as exc:
+        raise ImportError("Dense regridding requires 'xarray' and 'xesmf'.") from exc
+
+    source_latitudes = np.asarray(source_latitudes)
+    source_longitudes = np.asarray(source_longitudes)
+    target_latitudes = np.asarray(target_latitudes)
+    target_longitudes = np.asarray(target_longitudes)
+    _validate_grid(source_latitudes, source_longitudes, "Source")
+    _validate_grid(target_latitudes, target_longitudes, "Target")
+    source_grid = xr.Dataset(
+        coords={
+            "lat": (("y", "x"), source_latitudes),
+            "lon": (("y", "x"), source_longitudes),
+        }
+    )
+    target_grid = xr.Dataset(
+        coords={
+            "lat": (("y", "x"), target_latitudes),
+            "lon": (("y", "x"), target_longitudes),
+        }
+    )
+    weights_path = Path(weights_path)
+    weights_path.parent.mkdir(parents=True, exist_ok=True)
+    return xe.Regridder(
+        source_grid,
+        target_grid,
+        method,
+        filename=str(weights_path),
+        reuse_weights=weights_path.exists(),
+    )
+
+
+def regrid_masked(
+    values: np.ndarray,
+    valid_mask: np.ndarray,
+    regridder: Any,
+    *,
+    minimum_coverage: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Regrid valid values and retain targets meeting a coverage threshold."""
+    try:
+        import xarray as xr
+    except ImportError as exc:
+        raise ImportError("Masked dense regridding requires 'xarray'.") from exc
+    values = np.asarray(values, dtype=np.float32)
+    valid_mask = np.asarray(valid_mask, dtype=bool)
+    if values.ndim != 2 or valid_mask.shape != values.shape:
+        raise ValueError("Values and valid_mask must be matching rank-2 arrays.")
+    if not np.isfinite(minimum_coverage) or not 0.0 <= minimum_coverage <= 1.0:
+        raise ValueError("minimum_coverage must be between zero and one.")
+
+    numerator = regridder(
+        xr.DataArray(
+            np.where(valid_mask, values, 0.0).astype(np.float32), dims=("y", "x")
+        )
+    )
+    coverage = regridder(
+        xr.DataArray(valid_mask.astype(np.float32), dims=("y", "x"))
+    )
+    coverage_values = np.asarray(coverage.values, dtype=np.float32)
+    target_valid = np.isfinite(coverage_values) & (
+        coverage_values >= np.float32(minimum_coverage)
+    )
+    with np.errstate(invalid="ignore", divide="ignore"):
+        target_values = np.asarray(numerator.values, dtype=np.float32) / coverage_values
+    target_values = np.where(target_valid, target_values, np.nan).astype(np.float32)
+    return target_values, target_valid

@@ -13,10 +13,16 @@
 INIT_TIME="@[INIT_TIME]"
 PACKAGEROOT="@[PACKAGEROOT]"
 DATAROOT="@[DATAROOT]"
+RUNDA="@[RUNDA]"
 
 # conda
 source ${PACKAGEROOT}/etc/env.sh
 
 # job
-echo "In get_ics, init_time=${INIT_TIME} "
-python3 ${PACKAGEROOT}/src/get_ics.py ${INIT_TIME} --base_dir ${DATAROOT}
+GET_ICS_ARGS=()
+if [ "$RUNDA" == "YES" ]; then
+    GET_ICS_ARGS+=(--forecast-background)
+fi
+
+echo "In get_ics, init_time=${INIT_TIME}, run_da=${RUNDA}"
+python3 ${PACKAGEROOT}/src/get_ics.py ${INIT_TIME} --base_dir ${DATAROOT} "${GET_ICS_ARGS[@]}"
