@@ -268,6 +268,22 @@ class Netcdf2Grib:
         accumulation_hours: Optional[int] = None,
     ) -> grib2io.Grib2Message:
 
+        parameter_var_name = base_variable if base_variable is not None else var_name
+        disc, cat, num, default_surface, _ = self._get_grib_param_info(parameter_var_name)
+
+        # grib2io's default section0 argument is a shared mutable numpy array.
+        # Passing a fresh array is essential when a file mixes disciplines: LAND
+        # uses discipline 2 while almost all other HRRRCast fields use discipline
+        # 0. Otherwise, later messages mutate LAND's discipline back to 0 before
+        # packing, encoding it as TMP instead of LAND.
+        section0 = np.array([
+            int.from_bytes(b"GRIB", byteorder="big"),
+            0,
+            disc,
+            2,
+            0,
+        ], dtype=np.int64)
+
         # 1. Define Section 1 (Identification Section)
         section1 = np.array([
             7,               # Center: 7 (NCEP)
@@ -315,6 +331,7 @@ class Netcdf2Grib:
             # interval and requires at least one time-range specification.
             message_pdtn = 5
         msg = grib2io.Grib2Message(
+            section0=section0,
             section1=section1,
             section3=self.section3,
             pdtn=message_pdtn,
@@ -331,8 +348,6 @@ class Netcdf2Grib:
         )
 
         # 3. Set parameter keys
-        parameter_var_name = base_variable if base_variable is not None else var_name
-        disc, cat, num, default_surface, _ = self._get_grib_param_info(parameter_var_name)
         msg.discipline = disc
         msg.parameterCategory = cat
         msg.parameterNumber = num
