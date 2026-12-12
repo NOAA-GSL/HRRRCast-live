@@ -1959,7 +1959,7 @@ class WeatherForecaster:
                 X_static,
                 point_guidance=point_guidance,
                 dense_guidance=dense_guidance,
-                member=0,
+                member=self.members[0],
             )
             analysis_state = tf.clip_by_value(
                 y_analyses[..., :self.predicted_channels],
