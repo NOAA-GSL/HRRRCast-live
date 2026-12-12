@@ -3,7 +3,6 @@
 
 import argparse
 import logging
-import shutil
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -92,7 +91,7 @@ def download_hrrrcast_file(year: str, month: str, day: str, hour: str,
 def copy_local_hrrrcast_f01(source_dt, local_base_dir: str,
                             output_dir: Path, output_date: str,
                             output_hour: str) -> bool:
-    """Copy the previous local HRRRCast m00 f01 into the IC directory."""
+    """Link the previous local HRRRCast m00 f01 into the IC directory."""
     logger = logging.getLogger(__name__)
     source_date = source_dt.strftime('%Y%m%d')
     source_hour = source_dt.strftime('%H')
@@ -119,13 +118,14 @@ def copy_local_hrrrcast_f01(source_dt, local_base_dir: str,
         return False
 
     try:
-        shutil.copy2(source, temporary)
+        temporary.unlink(missing_ok=True)
+        temporary.symlink_to(source.resolve())
         temporary.replace(destination)
-        logger.info(f"Copied local HRRRCast background: {source} -> {destination}")
+        logger.info(f"Linked local HRRRCast background: {source} -> {destination}")
         return True
     except OSError as e:
         temporary.unlink(missing_ok=True)
-        logger.warning(f"Failed to copy local HRRRCast background {source}: {e}")
+        logger.warning(f"Failed to link local HRRRCast background {source}: {e}")
         return False
 
 
@@ -175,7 +175,7 @@ def download_hrrr_data(datetime_str: str, base_dir: str = "{DATAROOT}/",
                        local_hrrrcast_dir: Optional[str] = None) -> dict:
     """Download an analysis or a forecast background valid at initialization.
 
-    Forecast backgrounds first copy the local t-1 HRRRCast f01 when available.
+    Forecast backgrounds first link the local t-1 HRRRCast f01 when available.
     Otherwise, remote HRRRCast cycles are searched from t-1 through the
     configured lookback limit, using the corresponding forecast lead so every
     candidate is valid at t. HRRR pressure/surface f01 files are the final

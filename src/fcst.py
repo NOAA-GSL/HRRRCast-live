@@ -67,7 +67,7 @@ import utils
 from utils import setup_logging
 from diagnostics import compute_diagnostics
 from cf_attributes import apply_cf_attributes, get_cf_encoding
-from compute_pmm import compute_PMM
+from tqdm import tqdm
 
 logger = None
 
@@ -1002,7 +1002,12 @@ class WeatherForecaster:
         n_steps = tf.shape(self.inference_steps)[0]
         prev_x0 = None
         prev_h = None
-        for t_ in tf.range(n_steps):
+        for t_ in tqdm(
+            tf.range(n_steps),
+            total=int(n_steps),
+            desc="SDA diffusion",
+            unit="step",
+        ):
             ti = n_steps - 1 - t_
 
             # compute predicted noise epsilon at this step
@@ -2144,9 +2149,7 @@ def main():
         # Run data assimilation
         if args.run_da:
             tf.keras.mixed_precision.set_global_policy("mixed_bfloat16")
-            # SDA requires a traced model call so GradientTape can propagate
-            # guidance through the denoiser efficiently.
-            sda_model = ForecastModel(use_tf_function=True)
+            sda_model = ForecastModel()
             sda_model.load_model(args.sda_model_path)
 
             run_data_assimilation(
@@ -2160,9 +2163,7 @@ def main():
 
         # Run forecast with the main model
         if True:
-            # Preserve the pre-DA eager inference behavior for forecasts. This
-            # avoids retaining shape-specific traced graphs across batches.
-            model = ForecastModel(use_tf_function=False)
+            model = ForecastModel()
             model.load_model(args.model_path)
 
             run_weather_forecast(
