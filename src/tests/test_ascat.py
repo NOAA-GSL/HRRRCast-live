@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import warnings
 
 import numpy as np
 import xarray as xr
@@ -15,6 +16,7 @@ from observations.schema import ObservationKind
 from observations.sources.ascat import (
     AscatAsset,
     AscatAuthenticationError,
+    AscatAvailabilityError,
     download_ascat_observations,
     prepare_ascat_observations,
 )
@@ -51,6 +53,8 @@ def raw_dataset() -> xr.Dataset:
         "wvc_quality_flag": (("row", "cell"), np.asarray([[0, 512, 0]], dtype=np.int32)),
     })
     dataset["time"].attrs["units"] = "seconds since 1970-01-01 00:00:00"
+    dataset["lat"].attrs["missing_value"] = np.float32(1.0e30)
+    dataset["lat"].encoding["_FillValue"] = np.float32(9.96921e36)
     return dataset
 
 
@@ -80,8 +84,18 @@ class AscatTest(unittest.TestCase):
 
     def test_download_requires_earthdata_token(self) -> None:
         with tempfile.TemporaryDirectory() as name, patch.dict("os.environ", {}, clear=True):
-            with self.assertRaises(AscatAuthenticationError):
-                download_ascat_observations(ANALYSIS, name, config(), json_get=lambda *args: cmr_payload())
+            lookup = Mock(return_value=cmr_payload())
+            with self.assertRaisesRegex(
+                AscatAuthenticationError,
+                "set EARTHDATA_TOKEN.*download ASCAT data",
+            ):
+                download_ascat_observations(
+                    ANALYSIS,
+                    name,
+                    config(),
+                    json_get=lookup,
+                )
+            lookup.assert_not_called()
 
     def test_prepare_filters_quality_and_converts_direction(self) -> None:
         with tempfile.TemporaryDirectory() as name:
@@ -93,11 +107,44 @@ class AscatTest(unittest.TestCase):
             xr.Dataset({"UGRD10M": (("stat",), stats), "VGRD10M": (("stat",), stats)}).to_netcdf(normalization)
             asset = AscatAsset((raw,), (URL,), ("sample",), (ANALYSIS,), (ANALYSIS,), ANALYSIS)
             output = directory / "obs.npz"
-            observations = prepare_ascat_observations(asset, ANALYSIS, grid, normalization, output, config())
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                observations = prepare_ascat_observations(
+                    asset, ANALYSIS, grid, normalization, output, config()
+                )
+            self.assertFalse(
+                any(
+                    isinstance(item.message, xr.SerializationWarning)
+                    for item in caught
+                )
+            )
             np.testing.assert_allclose(observations.values[124], [[-5.0, 0.0]], atol=1e-6)
             np.testing.assert_allclose(observations.values[125], [[0.0, 4.0]], atol=1e-6)
             np.testing.assert_allclose(observations.variances[124], [[1.5625, 1.5625]])
             self.assertTrue(output.is_file())
+
+    def test_prepare_reports_no_vectors_in_domain_as_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name); raw = directory / "sample.nc"; raw_dataset().to_netcdf(raw)
+            asset = AscatAsset((raw,), (URL,), ("sample",), (ANALYSIS,), (ANALYSIS,), ANALYSIS)
+            with (
+                patch(
+                    "observations.sources.ascat.load_hrrr_grid",
+                    return_value=(np.zeros((2, 2)), np.zeros((2, 2))),
+                ),
+                patch(
+                    "observations.sources.ascat.lat_lon_to_hrrr_fractional_coordinates",
+                    return_value=(np.zeros((2, 2)), np.asarray([False, False])),
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    AscatAvailabilityError,
+                    "No ASCAT vectors are inside the HRRR domain",
+                ):
+                    prepare_ascat_observations(
+                        asset, ANALYSIS, "grid.npz", "normalization.nc",
+                        directory / "obs.npz", config(),
+                    )
 
 
 if __name__ == "__main__":

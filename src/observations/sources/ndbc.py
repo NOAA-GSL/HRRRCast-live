@@ -1,9 +1,10 @@
 """Official NOAA NDBC surface observations for HRRR point assimilation.
 
 Station metadata are obtained from the NDBC active-stations feed and standard
-meteorological observations from the public ``realtime2`` archive.  Retrieval
-writes a self-describing JSON cache atomically.  Preparation selects the newest
-observation per station inside the configured, inclusive assimilation window,
+meteorological observations from the public ``realtime2`` feed, with yearly
+historical-file fallback for analysis times outside its retention period.
+Retrieval writes a self-describing JSON cache atomically. Preparation selects
+the newest observation per station inside the configured, inclusive assimilation window,
 applies conservative physical range checks, projects stations to fractional
 HRRR coordinates, and emits a :class:`PointObservationSet`.
 
@@ -14,8 +15,10 @@ pressure in hPa, so it is mapped to ``MSLMA`` after conversion to Pa.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import gzip
 import json
 import logging
 import os
@@ -46,6 +49,7 @@ from ._normalization import surface_normalization_stats
 LOGGER = logging.getLogger(__name__)
 _DEFAULT_STATION_ENDPOINT = "https://www.ndbc.noaa.gov/activestations.xml"
 _DEFAULT_DATA_ENDPOINT = "https://www.ndbc.noaa.gov/data/realtime2"
+_DEFAULT_HISTORICAL_DATA_ENDPOINT = "https://www.ndbc.noaa.gov/data/historical/stdmet"
 _DEFAULT_PROVIDER = "NOAA National Data Buoy Center"
 _CACHE_SCHEMA = "noaa-ndbc-surface-cache-v1"
 _SUPPORTED_VARIABLES = frozenset({"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"})
@@ -57,6 +61,8 @@ _EXPLICIT_MSL_COLUMNS = (
     "MSLPRES",
     "SEA_LEVEL_PRESSURE",
     "SEALEVELPRESSURE",
+    "BAR",
+    "BARO",
 )
 
 
@@ -213,9 +219,19 @@ def _observation_time(row: Mapping[str, Any]) -> datetime | None:
 def parse_ndbc_realtime(
     payload: bytes | str,
     station: Mapping[str, Any],
+    *,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse one NDBC ``realtime2/*h.txt`` standard-meteorological file."""
+    """Parse an NDBC real-time or historical standard-meteorological file."""
+    start = as_utc(start_time) if start_time is not None else None
+    end = as_utc(end_time) if end_time is not None else None
     if isinstance(payload, bytes):
+        if payload.startswith(b"\x1f\x8b"):
+            try:
+                payload = gzip.decompress(payload)
+            except OSError as exc:
+                raise ValueError("NDBC historical observation file is invalid gzip.") from exc
         try:
             text = payload.decode("ascii")
         except UnicodeDecodeError as exc:
@@ -265,6 +281,10 @@ def parse_ndbc_realtime(
         row = dict(zip(header, fields))
         observed_at = _observation_time(row)
         if observed_at is None:
+            continue
+        if (start is not None and observed_at < start) or (
+            end is not None and observed_at > end
+        ):
             continue
         report: dict[str, Any] = {
             "station_id": station_id,
@@ -448,7 +468,27 @@ def download_ndbc_observations(
         config.options.get("station_list_endpoint", _DEFAULT_STATION_ENDPOINT)
     ).strip()
     data_endpoint = str(config.options.get("endpoint", _DEFAULT_DATA_ENDPOINT)).rstrip("/")
-    if not station_endpoint or not data_endpoint:
+    historical_endpoint = str(
+        config.options.get(
+            "historical_endpoint", _DEFAULT_HISTORICAL_DATA_ENDPOINT
+        )
+    ).rstrip("/")
+    historical_fallback = bool(
+        config.options.get("historical_fallback_enabled", True)
+    )
+    realtime_retention_days = int(
+        config.options.get("realtime_retention_days", 45)
+    )
+    historical_download_workers = int(
+        config.options.get("historical_download_workers", 4)
+    )
+    if realtime_retention_days < 1:
+        raise ValueError("NDBC realtime_retention_days must be positive.")
+    if not 1 <= historical_download_workers <= 32:
+        raise ValueError("NDBC historical_download_workers must be between 1 and 32.")
+    if not station_endpoint or not data_endpoint or (
+        historical_fallback and not historical_endpoint
+    ):
         raise ValueError("NDBC station-list and data endpoints must not be empty.")
 
     analysis = as_utc(analysis_time)
@@ -465,6 +505,7 @@ def download_ndbc_observations(
         )
 
     transport = http_get or _default_http_get
+    retrieved_at = as_utc((now or (lambda: datetime.now(timezone.utc)))())
     station_payload = _fetch_with_retry(
         station_endpoint, transport, attempts, retry_seconds, timeout_seconds, user_agent
     )
@@ -493,31 +534,110 @@ def download_ndbc_observations(
     reports: list[dict[str, Any]] = []
     station_urls: list[str] = []
     failures: dict[str, str] = {}
-    for station in stations:
-        station_id = station["station_id"]
-        url = f"{data_endpoint}/{station_id.lower()}h.txt"
-        try:
-            body = _fetch_with_retry(
-                url, transport, attempts, retry_seconds, timeout_seconds, user_agent
-            )
-            station_reports = parse_ndbc_realtime(body, station)
-            reports.extend(station_reports)
-            station_urls.append(url)
-        except (FileNotFoundError, RuntimeError, ValueError) as exc:
-            failures[station_id] = str(exc)
-            LOGGER.warning("Skipping NDBC station %s: %s", station_id, exc)
+    window_start = analysis - timedelta(
+        minutes=config.assimilation_window.before_minutes
+    )
+    window_end = analysis + timedelta(
+        minutes=config.assimilation_window.after_minutes
+    )
+    use_realtime = (
+        not historical_fallback
+        or window_end >= retrieved_at - timedelta(days=realtime_retention_days)
+    )
+    if use_realtime:
+        for station in stations:
+            station_id = station["station_id"]
+            url = f"{data_endpoint}/{station_id.lower()}h.txt"
+            try:
+                body = _fetch_with_retry(
+                    url,
+                    transport,
+                    attempts,
+                    retry_seconds,
+                    timeout_seconds,
+                    user_agent,
+                )
+                reports.extend(
+                    parse_ndbc_realtime(
+                        body,
+                        station,
+                        start_time=window_start,
+                        end_time=window_end,
+                    )
+                )
+                station_urls.append(url)
+            except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                failures[station_id] = str(exc)
+                LOGGER.debug("Skipping NDBC station %s: %s", station_id, exc)
     selected = select_ndbc_reports(reports, analysis, config)
+    retrieval_mode = "realtime"
+    if not selected and historical_fallback:
+        years = range(window_start.year, window_end.year + 1)
+        historical_reports: list[dict[str, Any]] = []
+        station_years = [
+            (station, year) for station in stations for year in years
+        ]
+
+        def fetch_historical(
+            station_year: tuple[dict[str, Any], int],
+        ) -> tuple[str, int, str, list[dict[str, Any]], Exception | None]:
+            station, year = station_year
+            station_id = station["station_id"]
+            url = f"{historical_endpoint}/{station_id.lower()}h{year}.txt.gz"
+            try:
+                body = _fetch_with_retry(
+                    url,
+                    transport,
+                    attempts,
+                    retry_seconds,
+                    timeout_seconds,
+                    user_agent,
+                )
+                station_reports = parse_ndbc_realtime(
+                    body,
+                    station,
+                    start_time=window_start,
+                    end_time=window_end,
+                )
+                return station_id, year, url, station_reports, None
+            except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                return station_id, year, url, [], exc
+
+        with ThreadPoolExecutor(max_workers=historical_download_workers) as executor:
+            for station_id, year, url, station_reports, error in executor.map(
+                fetch_historical, station_years
+            ):
+                if error is None:
+                    historical_reports.extend(station_reports)
+                    station_urls.append(url)
+                else:
+                    failures[f"{station_id}:{year}"] = str(error)
+                    LOGGER.debug(
+                        "Skipping historical NDBC station %s for %s: %s",
+                        station_id,
+                        year,
+                        error,
+                    )
+        reports = historical_reports
+        selected = select_ndbc_reports(reports, analysis, config)
+        retrieval_mode = "historical"
+        if selected:
+            # A yearly file can contain tens of thousands of rows per station.
+            # This cache is analysis-specific, so retain only the selected rows.
+            reports = selected
     if not selected:
         raise NdbcAvailabilityError(
-            "No NDBC reports are inside the configured assimilation window."
+            "No NDBC real-time or historical reports are inside the configured "
+            "assimilation window."
         )
 
-    retrieved_at = as_utc((now or (lambda: datetime.now(timezone.utc)))())
     cache_payload = {
         "schema": _CACHE_SCHEMA,
         "provider": _DEFAULT_PROVIDER,
         "station_list_url": station_endpoint,
         "data_endpoint": data_endpoint,
+        "historical_data_endpoint": historical_endpoint,
+        "retrieval_mode": retrieval_mode,
         "request_urls": station_urls,
         "retrieved_at": format_utc(retrieved_at),
         "analysis_time": format_utc(analysis),
@@ -712,8 +832,9 @@ def prepare_ndbc_observations(
             "normalization_file": str(normalization_path),
             "time_selection": "newest_per_station_inside_inclusive_assimilation_window",
             "causality_note": (
-                "NDBC realtime2 supplies observation times but not receipt times; "
-                "no observation later than the window end is selected."
+                f"NDBC {cache.get('retrieval_mode', 'realtime')} data supplies "
+                "observation times but not receipt times; no observation later "
+                "than the window end is selected."
             ),
             "pressure_policy": (
                 "NOAA NDBC standard-met PRES is sea-level pressure in hPa; "

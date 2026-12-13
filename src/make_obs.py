@@ -14,6 +14,7 @@ from observations import (
     ObservationSourceConfig,
 )
 from observations.sources import (
+    AscatAvailabilityError,
     MadisAcarsAvailabilityError,
     ascat_asset_from_path,
     GoesScanAsset,
@@ -383,9 +384,10 @@ def prepare_observations(
                 raw_file=raw_file,
                 weights_file=source_weights_file,
             )
-        except MadisAcarsAvailabilityError as exc:
+        except (AscatAvailabilityError, MadisAcarsAvailabilityError) as exc:
             if source_config.required or source_ids is not None:
                 raise
+            output_path.unlink(missing_ok=True)
             LOGGER.warning(
                 "Skipping optional observation source %s: %s",
                 source_config.source_id,
@@ -395,6 +397,7 @@ def prepare_observations(
         except Exception:
             if source_config.required or source_ids is not None:
                 raise
+            output_path.unlink(missing_ok=True)
             LOGGER.warning(
                 "Skipping optional observation source %s after preparation failed.",
                 source_config.source_id,

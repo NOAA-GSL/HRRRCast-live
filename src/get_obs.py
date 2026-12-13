@@ -14,6 +14,7 @@ from observations import (
     ObservationSourceConfig,
 )
 from observations.sources import (
+    AscatAuthenticationError,
     AscatAvailabilityError,
     GoesWindsAvailabilityError,
     MadisAcarsAvailabilityError,
@@ -180,6 +181,7 @@ def download_observations(
                     MadisAcarsAvailabilityError,
                     MadisProfilerAvailabilityError,
                     MadisMaritimeAvailabilityError,
+                    AscatAuthenticationError,
                     AscatAvailabilityError,
                     GoesWindsAvailabilityError,
                     NdbcAvailabilityError,

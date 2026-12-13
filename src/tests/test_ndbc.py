@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import gzip
 import json
 from pathlib import Path
 import tempfile
@@ -54,6 +55,10 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
     options: dict[str, object] = {
         "station_list_endpoint": "https://www.ndbc.noaa.gov/activestations.xml",
         "endpoint": "https://www.ndbc.noaa.gov/data/realtime2",
+        "historical_endpoint": "https://www.ndbc.noaa.gov/data/historical/stdmet",
+        "historical_fallback_enabled": True,
+        "realtime_retention_days": 45,
+        "historical_download_workers": 2,
         "bbox": [20.0, -130.0, 55.0, -60.0],
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
         "error_stddevs": {
@@ -132,6 +137,17 @@ class NdbcTest(unittest.TestCase):
         self.assertEqual(explicit["sea_level_pressure_source_column"], "SLP")
         self.assertEqual(explicit["sea_level_pressure_hpa"], "1001.5")
 
+        filtered = parse_ndbc_realtime(
+            STANDARD_DATA,
+            station,
+            start_time=datetime(2024, 5, 6, 23, 30, tzinfo=UTC),
+            end_time=datetime(2024, 5, 6, 23, 45, tzinfo=UTC),
+        )
+        self.assertEqual(
+            [report["observation_time"] for report in filtered],
+            ["2024-05-06T23:40:00Z"],
+        )
+
     def test_wind_components_use_meters_per_second(self) -> None:
         u_west, v_west = wind_components(10.0, 270.0) or (np.nan, np.nan)
         self.assertAlmostEqual(u_west, 10.0)
@@ -202,6 +218,65 @@ class NdbcTest(unittest.TestCase):
                 download_ndbc_observations(
                     ANALYSIS_TIME, directory_name, _config(), http_get=get
                 )
+
+    def test_download_falls_back_to_gzipped_historical_data(self) -> None:
+        recent = STANDARD_DATA.replace(b"2024 05 06", b"2026 12 13")
+        requested: list[str] = []
+
+        def get(url: str, *_: object) -> bytes:
+            requested.append(url)
+            if url.endswith(".xml"):
+                return STATIONS_XML
+            if "/realtime2/" in url:
+                return recent
+            self.assertTrue(url.endswith("/41001h2024.txt.gz"))
+            return gzip.compress(STANDARD_DATA)
+
+        with tempfile.TemporaryDirectory() as directory_name:
+            asset = download_ndbc_observations(
+                ANALYSIS_TIME,
+                directory_name,
+                _config(),
+                http_get=get,
+                now=lambda: datetime(2024, 5, 7, tzinfo=UTC),
+            )
+
+            payload = json.loads(asset.path.read_text())
+            self.assertEqual(payload["retrieval_mode"], "historical")
+            self.assertIn(
+                "https://www.ndbc.noaa.gov/data/historical/stdmet/41001h2024.txt.gz",
+                requested,
+            )
+            self.assertEqual(
+                select_ndbc_reports(payload["reports"], ANALYSIS_TIME, _config())[0][
+                    "observation_time"
+                ],
+                "2024-05-06T23:50:00Z",
+            )
+
+    def test_old_analysis_skips_realtime_and_filters_annual_rows(self) -> None:
+        requested: list[str] = []
+
+        def get(url: str, *_: object) -> bytes:
+            requested.append(url)
+            if url.endswith(".xml"):
+                return STATIONS_XML
+            self.assertNotIn("/realtime2/", url)
+            return gzip.compress(STANDARD_DATA)
+
+        with tempfile.TemporaryDirectory() as directory_name:
+            asset = download_ndbc_observations(
+                ANALYSIS_TIME,
+                directory_name,
+                _config(),
+                http_get=get,
+                now=lambda: datetime(2026, 12, 13, tzinfo=UTC),
+            )
+
+            payload = json.loads(asset.path.read_text())
+            self.assertEqual(payload["retrieval_mode"], "historical")
+            self.assertEqual(len(payload["reports"]), 1)
+            self.assertFalse(any("/realtime2/" in url for url in requested))
 
     def test_prepare_normalizes_variances_projects_and_maps_pres(self) -> None:
         station = {"station_id": "41001", "latitude": 34.7, "longitude": -72.7}

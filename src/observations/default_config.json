@@ -305,7 +305,7 @@
       "source_id": "ndbc",
       "source_type": "ndbc",
       "representation": "point",
-      "enabled": false,
+      "enabled": true,
       "required": false,
       "default_variance": 0.2,
       "assimilation_window": {
@@ -315,6 +315,10 @@
       "options": {
         "station_list_endpoint": "https://www.ndbc.noaa.gov/activestations.xml",
         "endpoint": "https://www.ndbc.noaa.gov/data/realtime2",
+        "historical_endpoint": "https://www.ndbc.noaa.gov/data/historical/stdmet",
+        "historical_fallback_enabled": true,
+        "realtime_retention_days": 45,
+        "historical_download_workers": 4,
         "bbox": [20.0, -130.0, 55.0, -60.0],
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
         "error_stddevs": {
@@ -328,8 +332,7 @@
         "download_attempts": 3,
         "download_retry_seconds": 5,
         "request_timeout_seconds": 30,
-        "grid_id": "hrrr-conus",
-        "duplication_note": "Disabled by default because reports can overlap madis maritime; enable with cross-source duplicate handling."
+        "grid_id": "hrrr-conus"
       }
     },
     {
@@ -390,7 +393,7 @@
       "source_id": "ascat",
       "source_type": "ascat",
       "representation": "point",
-      "enabled": false,
+      "enabled": true,
       "required": false,
       "default_variance": 0.2,
       "assimilation_window": {

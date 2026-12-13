@@ -60,7 +60,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | `sources/metar.py` | NOAA AWC JSON retrieval, receipt-time-aware selection, unit conversion, fractional-HRRR coordinate assignment, normalization, and point NPZ creation. |
 | `sources/madis_raob.py` | NOAA MADIS hourly radiosonde retrieval, gzip/NetCDF validation, QC, pressure interpolation, normalization, and point NPZ creation. |
 | `sources/madis_mesonet.py` | MADIS integrated-mesonet retrieval, restrictions, receipt-time/QC filtering, and surface point preparation. |
-| `sources/ndbc.py` | NDBC station discovery, real-time text parsing, causal selection, and maritime surface point preparation. |
+| `sources/ndbc.py` | NDBC station discovery, real-time and yearly historical standard-met parsing, causal selection, and maritime surface point preparation. |
 | `sources/nexrad_vwp.py` | NEXRAD Level III VAD/VWP discovery, download, Product 48 tabular decoding, RMS QC, explicit vertical mapping, and U/V point preparation. |
 | `sources/madis_profiler.py` | MADIS profiler retrieval, component QC, explicit model-height mapping, and pressure-channel U/V preparation. |
 | `sources/ascat.py` | PO.DAAC ASCAT CMR discovery, Earthdata download, quality filtering, and surface U/V point preparation. |

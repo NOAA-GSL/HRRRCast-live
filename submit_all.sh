@@ -38,8 +38,8 @@ fi
 
 GET_ICS_WALLTIME="00:10:00"
 MAKE_ICS_WALLTIME="00:10:00"
-GET_OBS_WALLTIME="00:10:00"
-MAKE_OBS_WALLTIME="00:10:00"
+GET_OBS_WALLTIME="00:15:00"
+MAKE_OBS_WALLTIME="00:15:00"
 PLOT_WALLTIME="00:30:00"
 
 # set deadline only for near-realtime non-synoptic runs
@@ -59,6 +59,9 @@ PMM_MIN_AGE_SECONDS="90"
 PMM_TIMEOUT_SECONDS="600"
 NETCDF2GRIB_SECTION3=
 WGRIB2="wgrib2"
+
+# set earthdata token for downloading ASCAT data
+EARTHDATA_TOKEN=""
 
 # submit job and check for failures
 submit_with_check() {

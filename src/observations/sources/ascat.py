@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+import warnings
 
 import numpy as np
 import xarray as xr
@@ -184,6 +185,13 @@ def download_ascat_observations(
     retry_seconds = float(config.options.get("download_retry_seconds", 5.0))
     if timeout <= 0 or attempts < 1 or retry_seconds < 0:
         raise ValueError("Invalid ASCAT timeout or retry settings.")
+    token_env = str(config.options.get("token_env", "EARTHDATA_TOKEN"))
+    token = os.environ.get(token_env, "").strip()
+    if not token:
+        raise AscatAuthenticationError(
+            f"ASCAT download skipped: set {token_env} to an Earthdata bearer "
+            "token to download ASCAT data."
+        )
     user_agent = str(config.options.get("user_agent", "HRRRCast/1.0 (ASCAT ingestion)"))
     lookup = json_get or _default_json_get
     granules_by_url: dict[str, _Granule] = {}
@@ -195,9 +203,6 @@ def download_ascat_observations(
     )
     if not granules:
         raise AscatAvailabilityError("No PO.DAAC ASCAT granules overlap the assimilation window and bounding box.")
-    token = os.environ.get(str(config.options.get("token_env", "EARTHDATA_TOKEN")), "").strip()
-    if not token:
-        raise AscatAuthenticationError("ASCAT downloads require an Earthdata bearer token in EARTHDATA_TOKEN.")
     directory = Path(output_directory)
     directory.mkdir(parents=True, exist_ok=True)
     transfer = downloader or _download
@@ -339,7 +344,19 @@ def prepare_ascat_observations(
         "quality": ["wvc_quality_flag", "quality_flag"],
     }
     for path in asset.paths:
-        with xr.open_dataset(path, decode_times=False, mask_and_scale=True) as dataset:
+        # PO.DAAC ASCAT files can declare equivalent _FillValue and
+        # missing_value sentinels. Xarray correctly masks them but emits one
+        # benign SerializationWarning for every affected variable.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"variable .* has multiple fill values .* decoding all values to NaN\.",
+                category=xr.SerializationWarning,
+            )
+            dataset = xr.open_dataset(
+                path, decode_times=False, mask_and_scale=True
+            )
+        with dataset:
             latitude = np.asarray(_find_variable(dataset, aliases.get("latitude", defaults["latitude"]), "latitude").values, dtype=np.float64)
             longitude = np.asarray(_find_variable(dataset, aliases.get("longitude", defaults["longitude"]), "longitude").values, dtype=np.float64)
             speed = np.asarray(_find_variable(dataset, aliases.get("wind_speed", defaults["wind_speed"]), "wind speed").values, dtype=np.float64)
@@ -372,13 +389,15 @@ def prepare_ascat_observations(
                 radians = np.deg2rad(flat_direction)
                 records.append({"time": observed, "latitude": flat_latitude, "longitude": flat_longitude, "UGRD10M": flat_speed * np.sin(radians), "VGRD10M": flat_speed * np.cos(radians), "quality": quality_flag, "path": str(path)})
     if not records:
-        raise ValueError("No quality-controlled ASCAT vectors are in the assimilation window.")
+        raise AscatAvailabilityError(
+            "No quality-controlled ASCAT vectors are in the assimilation window."
+        )
     grid_latitudes, grid_longitudes = load_hrrr_grid(hrrr_grid_path)
     coordinates, on_grid = lat_lon_to_hrrr_fractional_coordinates(np.asarray([record["latitude"] for record in records]), np.asarray([record["longitude"] for record in records]), grid_latitudes, grid_longitudes)
     records = [record for record, keep in zip(records, on_grid) if keep]
     coordinates = coordinates[on_grid]
     if not records:
-        raise ValueError("No ASCAT vectors are inside the HRRR domain.")
+        raise AscatAvailabilityError("No ASCAT vectors are inside the HRRR domain.")
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
     variances: dict[int, np.ndarray] = {}

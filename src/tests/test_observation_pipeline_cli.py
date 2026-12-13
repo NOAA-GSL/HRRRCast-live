@@ -10,7 +10,12 @@ from unittest.mock import patch
 from get_obs import _download_source, download_observations
 from make_obs import _prepare_source, prepare_observations
 from observations import DEFAULT_OBSERVATION_CONFIG, ObservationPipelineConfig
-from observations.sources import MadisAcarsAvailabilityError, NdbcAvailabilityError
+from observations.sources import (
+    AscatAuthenticationError,
+    AscatAvailabilityError,
+    MadisAcarsAvailabilityError,
+    NdbcAvailabilityError,
+)
 
 
 class ObservationPipelineCliTest(unittest.TestCase):
@@ -40,7 +45,9 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 "madis_acars",
                 "madis_maritime",
                 "madis_profiler",
+                "ndbc",
                 "nexrad_vwp",
+                "ascat",
                 "goes_winds",
             },
         )
@@ -56,7 +63,9 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 "madis_acars",
                 "madis_maritime",
                 "madis_profiler",
+                "ndbc",
                 "nexrad_vwp",
+                "ascat",
                 "goes_winds",
             ],
         )
@@ -99,6 +108,43 @@ class ObservationPipelineCliTest(unittest.TestCase):
         self.assertIn("No NDBC reports are inside", messages)
         self.assertNotIn("Traceback", messages)
 
+    def test_optional_ascat_missing_token_is_logged_without_traceback(self) -> None:
+        default_config = ObservationPipelineConfig.load_json(
+            DEFAULT_OBSERVATION_CONFIG
+        )
+        ascat_config = ObservationPipelineConfig(
+            tuple(
+                replace(source, enabled=source.source_id == "ascat")
+                for source in default_config.sources
+            )
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch(
+                    "get_obs.ObservationPipelineConfig.load_json",
+                    return_value=ascat_config,
+                ),
+                patch(
+                    "get_obs._download_source",
+                    side_effect=AscatAuthenticationError(
+                        "ASCAT download skipped: set EARTHDATA_TOKEN to an "
+                        "Earthdata bearer token to download ASCAT data."
+                    ),
+                ),
+                self.assertLogs("get_obs", level="WARNING") as captured,
+            ):
+                assets = download_observations(
+                    "2024-05-06T23",
+                    base_dir=directory,
+                    config_path=DEFAULT_OBSERVATION_CONFIG,
+                )
+
+        self.assertNotIn("ascat", assets)
+        messages = "\n".join(captured.output)
+        self.assertIn("Skipping optional observation source ascat", messages)
+        self.assertIn("set EARTHDATA_TOKEN", messages)
+        self.assertNotIn("Traceback", messages)
+
     def test_prepares_all_enabled_sources_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             with patch("make_obs._prepare_source") as mocked:
@@ -123,7 +169,9 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 "madis_acars",
                 "madis_maritime",
                 "madis_profiler",
+                "ndbc",
                 "nexrad_vwp",
+                "ascat",
                 "goes_winds",
             },
         )
@@ -139,7 +187,9 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 "madis_acars",
                 "madis_maritime",
                 "madis_profiler",
+                "ndbc",
                 "nexrad_vwp",
+                "ascat",
                 "goes_winds",
             ],
         )
@@ -155,7 +205,9 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 "madis_acars_obs.npz",
                 "madis_maritime_obs.npz",
                 "madis_profiler_obs.npz",
+                "ndbc_obs.npz",
                 "nexrad_vwp_obs.npz",
+                "ascat_obs.npz",
                 "goes_winds_obs.npz",
             ],
         )
@@ -215,6 +267,51 @@ class ObservationPipelineCliTest(unittest.TestCase):
         messages = "\n".join(captured.output)
         self.assertIn("Skipping optional observation source madis_acars", messages)
         self.assertIn("No causally available MADIS ACARS", messages)
+        self.assertNotIn("Traceback", messages)
+
+    def test_optional_ascat_unavailability_removes_stale_output(self) -> None:
+        def fake_prepare(**kwargs):
+            if kwargs["source_config"].source_id == "ascat":
+                raise AscatAvailabilityError(
+                    "No ASCAT vectors are inside the HRRR domain."
+                )
+
+        default_config = ObservationPipelineConfig.load_json(
+            DEFAULT_OBSERVATION_CONFIG
+        )
+        ascat_config = ObservationPipelineConfig(
+            tuple(
+                replace(source, enabled=source.source_id == "ascat")
+                for source in default_config.sources
+            )
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            stale_output = Path(directory) / "20240506" / "23" / "ascat_obs.npz"
+            stale_output.parent.mkdir(parents=True)
+            stale_output.write_bytes(b"stale")
+            with (
+                patch(
+                    "make_obs.ObservationPipelineConfig.load_json",
+                    return_value=ascat_config,
+                ),
+                patch("make_obs._prepare_source", side_effect=fake_prepare),
+                self.assertLogs("make_obs", level="WARNING") as captured,
+            ):
+                output_paths = prepare_observations(
+                    "normalization.nc",
+                    "2024-05-06T23",
+                    hrrr_grid_file="hrrr.grib2",
+                    base_dir=directory,
+                    output_dir=directory,
+                    config_path=DEFAULT_OBSERVATION_CONFIG,
+                )
+
+            self.assertFalse(stale_output.exists())
+
+        self.assertNotIn("ascat", output_paths)
+        messages = "\n".join(captured.output)
+        self.assertIn("Skipping optional observation source ascat", messages)
+        self.assertIn("No ASCAT vectors are inside the HRRR domain", messages)
         self.assertNotIn("Traceback", messages)
 
     def test_explicit_source_limits_processing(self) -> None:
