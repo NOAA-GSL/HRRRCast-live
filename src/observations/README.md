@@ -234,13 +234,15 @@ Surface channel indices are derived from each configured variable name using the
 
 ### Access and retrieval
 
-The `madis_radiosonde` source uses NOAA's unrestricted MADIS public archive at `https://madis-data.ncep.noaa.gov/madisPublic1/data/archive`. Hourly gzip files are read from `YYYY/MM/DD/point/raob/netcdf/YYYYMMDD_HH00.gz`. Every archive hour touched by the assimilation window is requested, successfully downloaded payloads are validated as NetCDF, and decompressed files are atomically cached as:
+The MADIS sources use NOAA's unrestricted public service at `https://madis-data.ncep.noaa.gov/madisPublic1/data`. For each hour, retrieval first checks the finalized archive URL under `archive/YYYY/MM/DD/<dataset>/YYYYMMDD_HH00.gz`. If that URL returns HTTP 404, it checks the rolling real-time URL `<dataset>/YYYYMMDD_HH00.gz`. The rolling tree is important for live runs because finalized archive files may appear many hours later even though usable data has already been published outside the archive. `options.realtime_root` configures this fallback and can be omitted to retain archive-only behavior.
+
+Every hour touched by the assimilation window is requested, successfully downloaded payloads are validated as NetCDF, and decompressed files are atomically cached as:
 
 ```text
 <base_dir>/<YYYYMMDD>/<HH>/madis_raob_<YYYYMMDDTHH0000Z>.nc
 ```
 
-HTTP 404 means that an hourly segment is not published and is skipped. The source remains optional, so the pipeline continues when none of the requested segments is available. The public radiosonde dataset does not require credentials. `MADIS_USERNAME` and `MADIS_PASSWORD` are supported for an authorized MADIS archive tier when the endpoint/root is changed accordingly; credentials are read only from the environment.
+HTTP 404 from both archive and rolling URLs means that an hourly segment is not published and is skipped. A `.nc.url` sidecar records the URL actually used so provenance remains correct when cached files are prepared later. The source remains optional, so the pipeline continues when none of the requested segments is available. The public radiosonde dataset does not require credentials. `MADIS_USERNAME` and `MADIS_PASSWORD` are supported for an authorized MADIS tier when the endpoint/root is changed accordingly; credentials are read only from the environment.
 
 MADIS commonly receives only part of a radiosonde cycle by roughly HH+54 minutes and most of the remainder by roughly HH+94 minutes. The default two-hour causal lookback accommodates this latency, but an archive file's sounding time is not its original receipt time. Retrospective use therefore cannot exactly reproduce operational arrival causality. Retrieved URLs and retrieval time are retained in prepared metadata.
 
@@ -284,7 +286,8 @@ enabling this source operationally.
 ## MADIS profiler wind processing
 
 The default-enabled `madis_profiler` source reads the verified public MADIS
-archive path `LDAD/profiler/netCDF/YYYYMMDD_HH00.gz`. Hourly files contain
+path `LDAD/profiler/netCDF/YYYYMMDD_HH00.gz` from the finalized archive or
+rolling real-time tree. Hourly files contain
 integrated boundary-layer, UHF/VHF, and sodar profiles. Preparation selects the
 newest profile per station, rejects MADIS summary descriptors `X`, `Q`, `B`,
 and `k`, converts native U/V from knots to m/s, and maps the station to
@@ -323,8 +326,9 @@ enabling this source operationally.
 
 ## MADIS maritime processing
 
-The default-enabled `madis_maritime` source reads the public hourly archive
-path `point/maritime/netcdf/YYYYMMDD_HH00.gz`. It includes fixed and moored
+The default-enabled `madis_maritime` source reads the public hourly path
+`point/maritime/netcdf/YYYYMMDD_HH00.gz` from the finalized archive or rolling
+real-time tree. It includes fixed and moored
 platforms as well as moving, drifting, and ship reports, supplementing direct
 NDBC coverage. Temperature, dewpoint, mean-sea-level pressure, and wind are
 mapped to the existing surface channels; meteorological wind-from direction is

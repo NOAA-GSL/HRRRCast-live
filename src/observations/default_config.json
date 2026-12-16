@@ -136,6 +136,7 @@
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
         "archive_root": "/madisPublic1/data/archive",
+        "realtime_root": "/madisPublic1/data",
         "dataset_path": "point/raob/netcdf",
         "variables": ["UGRD", "VGRD", "TMP", "HGT", "SPFH"],
         "maximum_interpolation_gap_hpa": 100,
@@ -168,6 +169,7 @@
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
         "archive_root": "/madisPublic1/data/archive",
+        "realtime_root": "/madisPublic1/data",
         "dataset_path": "LDAD/mesonet/netCDF",
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
         "error_stddevs": {
@@ -202,6 +204,7 @@
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
         "archive_root": "/madisPublic1/data/archive",
+        "realtime_root": "/madisPublic1/data",
         "dataset_path": "point/acars/netcdf",
         "variables": ["UGRD", "VGRD", "TMP", "SPFH"],
         "maximum_log_pressure_distance": 0.06,
@@ -235,6 +238,7 @@
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
         "archive_root": "/madisPublic1/data/archive",
+        "realtime_root": "/madisPublic1/data",
         "dataset_path": "point/maritime/netcdf",
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
         "error_stddevs": {
@@ -265,6 +269,7 @@
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
         "archive_root": "/madisPublic1/data/archive",
+        "realtime_root": "/madisPublic1/data",
         "dataset_path": "LDAD/profiler/netCDF",
         "variables": ["UGRD", "VGRD"],
         "model_level_heights_msl_m": {

@@ -1,4 +1,4 @@
-"""Shared retrieval helpers for hourly MADIS gzip-compressed NetCDF archives."""
+"""Shared retrieval helpers for hourly MADIS gzip-compressed NetCDF files."""
 
 from __future__ import annotations
 
@@ -70,6 +70,54 @@ def request_url(
         f"{endpoint}/{archive_root}/{hour:%Y/%m/%d}/{dataset_path}/"
         f"{hour:%Y%m%d_%H00}.gz"
     )
+
+
+def request_urls(
+    hour: datetime,
+    config: ObservationSourceConfig,
+    *,
+    default_endpoint: str,
+    default_archive_root: str,
+    default_dataset_path: str,
+) -> tuple[str, ...]:
+    """Return archive and optional rolling real-time URLs for one hour."""
+    archive_url = request_url(
+        hour,
+        config,
+        default_endpoint=default_endpoint,
+        default_archive_root=default_archive_root,
+        default_dataset_path=default_dataset_path,
+    )
+    realtime_root_option = config.options.get("realtime_root")
+    if realtime_root_option is None:
+        return (archive_url,)
+
+    endpoint = str(config.options.get("endpoint", default_endpoint)).rstrip("/")
+    realtime_root = str(realtime_root_option).strip("/")
+    dataset_path = str(
+        config.options.get("dataset_path", default_dataset_path)
+    ).strip("/")
+    if not realtime_root:
+        raise ValueError("MADIS realtime_root must not be empty when configured.")
+    realtime_url = (
+        f"{endpoint}/{realtime_root}/{dataset_path}/{hour:%Y%m%d_%H00}.gz"
+    )
+    if realtime_url == archive_url:
+        return (archive_url,)
+    return archive_url, realtime_url
+
+
+def _provenance_path(path: Path) -> Path:
+    return path.with_suffix(path.suffix + ".url")
+
+
+def _cached_request_url(path: Path, fallback_url: str) -> str:
+    provenance_path = _provenance_path(path)
+    if provenance_path.is_file():
+        cached_url = provenance_path.read_text(encoding="utf-8").strip()
+        if cached_url:
+            return cached_url
+    return fallback_url
 
 
 def default_http_get(
@@ -162,7 +210,7 @@ def download_hourly_archive(
     urls: list[str] = []
     downloaded_any = False
     for hour in hours_in_window(analysis_time, config):
-        url = request_url(
+        candidate_urls = request_urls(
             hour,
             config,
             default_endpoint=default_endpoint,
@@ -172,46 +220,66 @@ def download_hourly_archive(
         path = directory / f"{file_prefix}_{hour:%Y%m%dT%H0000Z}.nc"
         if path.is_file() and path.stat().st_size > 0:
             paths.append(path)
-            urls.append(url)
+            urls.append(_cached_request_url(path, candidate_urls[0]))
             continue
 
         temporary_path = path.with_suffix(path.suffix + ".part")
-        unavailable = False
+        provenance_path = _provenance_path(path)
+        temporary_provenance_path = provenance_path.with_suffix(
+            provenance_path.suffix + ".part"
+        )
+        downloaded = False
         try:
-            for attempt in range(1, attempts + 1):
-                try:
-                    payload = transport(
-                        url, timeout_seconds, user_agent, username, password
-                    )
-                    temporary_path.write_bytes(decode_netcdf_payload(payload, url))
-                    os.replace(temporary_path, path)
-                    paths.append(path)
-                    urls.append(url)
-                    downloaded_any = True
-                    break
-                except HTTPError as exc:
-                    if exc.code == 404:
-                        unavailable = True
+            for url in candidate_urls:
+                unavailable = False
+                for attempt in range(1, attempts + 1):
+                    try:
+                        payload = transport(
+                            url, timeout_seconds, user_agent, username, password
+                        )
+                        temporary_path.write_bytes(decode_netcdf_payload(payload, url))
+                        temporary_provenance_path.write_text(
+                            url + "\n", encoding="utf-8"
+                        )
+                        os.replace(temporary_path, path)
+                        os.replace(temporary_provenance_path, provenance_path)
+                        paths.append(path)
+                        urls.append(url)
+                        downloaded_any = True
+                        downloaded = True
                         break
-                    if 400 <= exc.code < 500 and exc.code not in (408, 429):
-                        raise request_error(
-                            f"MADIS returned permanent HTTP {exc.code} for {url}."
-                        ) from exc
-                    if attempt == attempts:
-                        raise RuntimeError(f"Failed to download {label} from {url}.") from exc
-                except request_error:
-                    raise
-                except (URLError, OSError, ValueError) as exc:
-                    if attempt == attempts:
-                        raise RuntimeError(f"Failed to download {label} from {url}.") from exc
-                finally:
-                    temporary_path.unlink(missing_ok=True)
-                if attempt < attempts:
-                    time.sleep(retry_seconds)
+                    except HTTPError as exc:
+                        if exc.code == 404:
+                            unavailable = True
+                            break
+                        if 400 <= exc.code < 500 and exc.code not in (408, 429):
+                            raise request_error(
+                                f"MADIS returned permanent HTTP {exc.code} for {url}."
+                            ) from exc
+                        if attempt == attempts:
+                            raise RuntimeError(
+                                f"Failed to download {label} from {url}."
+                            ) from exc
+                    except request_error:
+                        raise
+                    except (URLError, OSError, ValueError) as exc:
+                        if attempt == attempts:
+                            raise RuntimeError(
+                                f"Failed to download {label} from {url}."
+                            ) from exc
+                    finally:
+                        temporary_path.unlink(missing_ok=True)
+                    if attempt < attempts:
+                        time.sleep(retry_seconds)
+                if downloaded:
+                    break
+                if not unavailable:
+                    break
         finally:
             temporary_path.unlink(missing_ok=True)
-        if unavailable and logger is not None:
-            logger.info("No %s archive was published for %s.", label, hour.isoformat())
+            temporary_provenance_path.unlink(missing_ok=True)
+        if not downloaded and logger is not None:
+            logger.info("No %s file was published for %s.", label, hour.isoformat())
 
     if not paths:
         raise availability_error(
@@ -246,12 +314,15 @@ def find_local_hourly_archive(
         if path.is_file() and path.stat().st_size > 0:
             paths.append(path)
             urls.append(
-                request_url(
-                    hour,
-                    config,
-                    default_endpoint=default_endpoint,
-                    default_archive_root=default_archive_root,
-                    default_dataset_path=default_dataset_path,
+                _cached_request_url(
+                    path,
+                    request_url(
+                        hour,
+                        config,
+                        default_endpoint=default_endpoint,
+                        default_archive_root=default_archive_root,
+                        default_dataset_path=default_dataset_path,
+                    ),
                 )
             )
     if not paths:

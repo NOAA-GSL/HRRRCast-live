@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 import warnings
 
 import numpy as np
@@ -191,6 +191,45 @@ class MadisAcarsTest(unittest.TestCase):
             self.assertEqual(cached.paths, asset.paths)
             discovered = find_local_madis_acars(directory / "cache", ANALYSIS_TIME, config)
             self.assertEqual(discovered.paths, asset.paths)
+
+    def test_download_falls_back_to_rolling_realtime_tree_after_archive_404(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_name:
+            directory = Path(directory_name)
+            source = directory / "source.nc"
+            _write_acars(source)
+            payload = gzip.compress(source.read_bytes())
+            calls: list[str] = []
+
+            def get(url: str, *_: object) -> bytes:
+                calls.append(url)
+                if "/data/archive/" in url:
+                    raise HTTPError(url, 404, "Not Found", None, None)
+                return payload
+
+            config = _config(
+                realtime_root="/madisPublic1/data",
+                download_attempts=1,
+            )
+            cache = directory / "cache"
+            asset = download_madis_acars(
+                ANALYSIS_TIME,
+                cache,
+                config,
+                http_get=get,
+            )
+
+            self.assertEqual(len(calls), 2 * len(asset.paths))
+            self.assertTrue(all("/data/archive/" in url for url in calls[::2]))
+            self.assertTrue(
+                all(
+                    "/madisPublic1/data/point/acars/netcdf/" in url
+                    for url in asset.request_urls
+                )
+            )
+            self.assertTrue(all("/data/archive/" not in url for url in asset.request_urls))
+
+            discovered = find_local_madis_acars(cache, ANALYSIS_TIME, config)
+            self.assertEqual(discovered.request_urls, asset.request_urls)
 
     def test_prepare_applies_causality_qc_level_mapping_and_normalization(self) -> None:
         with tempfile.TemporaryDirectory() as directory_name:
