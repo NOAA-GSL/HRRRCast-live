@@ -155,13 +155,13 @@ class NdbcTest(unittest.TestCase):
         self.assertEqual(wind_components(0.0, "MM"), (0.0, 0.0))
         self.assertIsNone(wind_components(101.0, 90.0))
 
-    def test_selection_is_inclusive_causal_and_newest_per_station(self) -> None:
+    def test_selection_is_nearest_per_station_with_earlier_tie_break(self) -> None:
         station = {"station_id": "41001", "latitude": 34.7, "longitude": -72.7}
         reports = parse_ndbc_realtime(STANDARD_DATA, station)
         selected = select_ndbc_reports(reports, ANALYSIS_TIME, _config())
         self.assertEqual(len(selected), 1)
-        # 23:50 is the inclusive end and must win; 22:40 is too old.
-        self.assertEqual(selected[0]["observation_time"], "2024-05-06T23:50:00Z")
+        # 23:20 and 23:40 are equally close to 23:30, so the earlier one wins.
+        self.assertEqual(selected[0]["observation_time"], "2024-05-06T23:20:00Z")
 
     def test_download_retries_writes_atomic_provenance_and_reuses_cache(self) -> None:
         with tempfile.TemporaryDirectory() as directory_name:
@@ -263,7 +263,7 @@ class NdbcTest(unittest.TestCase):
                 select_ndbc_reports(payload["reports"], ANALYSIS_TIME, _config())[0][
                     "observation_time"
                 ],
-                "2024-05-06T23:50:00Z",
+                "2024-05-06T23:20:00Z",
             )
 
     def test_old_analysis_skips_realtime_and_filters_annual_rows(self) -> None:
@@ -294,7 +294,7 @@ class NdbcTest(unittest.TestCase):
         station = {"station_id": "41001", "latitude": 34.7, "longitude": -72.7}
         standard = parse_ndbc_realtime(STANDARD_DATA, station)
         explicit = parse_ndbc_realtime(EXPLICIT_SLP_DATA, station)
-        # Different station allows both records to survive newest-per-station selection.
+        # Different station allows both records to survive per-station selection.
         explicit[0]["station_id"] = "41002"
         explicit[0]["latitude"] = 32.1
         explicit[0]["longitude"] = -75.2
@@ -332,10 +332,10 @@ class NdbcTest(unittest.TestCase):
             # Both NOAA PRES and explicit SLP are documented sea-level pressure.
             self.assertEqual(result.values[123].shape, (1, 2))
             self.assertEqual(result.values[121].shape, (1, 2))
-            np.testing.assert_allclose(result.values[121], [[0.71, 0.15]], atol=1e-6)
-            # The newest 41001 report is 9 m/s from 180 degrees (u=0), while
+            np.testing.assert_allclose(result.values[121], [[0.5, 0.15]], atol=1e-6)
+            # The nearest 41001 report is 5 m/s from 90 degrees (u=-5), while
             # 41002 is 10 m/s from 270 degrees (u=+10); normalize by std=2.
-            np.testing.assert_allclose(result.values[124], [[0.0, 5.0]], atol=1e-6)
+            np.testing.assert_allclose(result.values[124], [[-2.5, 5.0]], atol=1e-6)
             np.testing.assert_allclose(result.variances[123], [[0.04, 0.04]])
             np.testing.assert_allclose(result.variances[121], [[0.01, 0.01]])
             np.testing.assert_allclose(

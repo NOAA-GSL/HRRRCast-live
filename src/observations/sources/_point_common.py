@@ -3,12 +3,30 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from ..schema import PointObservationSet
+
+
+def nearest_time_key(
+    observation_time: datetime,
+    analysis_time: datetime,
+    *tie_breakers: object,
+) -> tuple[object, ...]:
+    """Order observations by distance to analysis, then earlier valid time.
+
+    Additional values provide deterministic source-specific tie breakers.  They
+    are considered only when two reports have the same valid time.
+    """
+    return (
+        abs((observation_time - analysis_time).total_seconds()),
+        observation_time,
+        *tie_breakers,
+    )
 
 
 def resolve_error_stddevs(

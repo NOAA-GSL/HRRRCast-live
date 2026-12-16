@@ -28,7 +28,11 @@ from ..schema import (
     format_utc,
 )
 from ._normalization import pressure_normalization_stats
-from ._point_common import normalized_point_arrays, resolve_error_stddevs
+from ._point_common import (
+    nearest_time_key,
+    normalized_point_arrays,
+    resolve_error_stddevs,
+)
 from ._madis_archive import (
     download_hourly_archive,
     explicit_archive_file,
@@ -383,15 +387,20 @@ def _read_reports(
                     "qc": qc,
                 }
                 previous = selected.get(identity)
-                ordering = (observation_time, received_time or observation_time)
+                ordering = nearest_time_key(
+                    observation_time,
+                    analysis,
+                    received_time or observation_time,
+                )
                 if previous is None:
                     selected[identity] = record
                 else:
-                    previous_ordering = (
+                    previous_ordering = nearest_time_key(
                         previous["observation_time"],
+                        analysis,
                         previous["received_time"] or previous["observation_time"],
                     )
-                    if ordering > previous_ordering:
+                    if ordering < previous_ordering:
                         selected[identity] = record
 
     return [selected[key] for key in sorted(selected)]
@@ -541,7 +550,7 @@ def prepare_madis_acars_observations(
             "maximum_pressure_difference_hpa": maximum_pressure_difference_hpa,
             "require_received_time": bool(config.options.get("require_received_time", True)),
             "received_time_selection": "timeReceived_fallback_to_fileTimeFSL",
-            "time_selection": "newest_received_record_per_time_location_pressure",
+            "time_selection": "nearest_to_analysis_record_per_time_location_pressure",
             "provenance_privacy": "tail_number_and_flight_identifiers_are_not_exposed",
             "normalization_file": str(normalization_path),
         },

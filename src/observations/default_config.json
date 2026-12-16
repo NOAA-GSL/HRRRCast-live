@@ -33,7 +33,7 @@
       "default_variance": 0.1,
       "assimilation_window": {
         "before_minutes": 15,
-        "after_minutes": 0
+        "after_minutes": 15
       },
       "options": {
         "product": "MergedReflectivityQCComposite_00.50",
@@ -66,7 +66,7 @@
       "default_variance": 0.1,
       "assimilation_window": {
         "before_minutes": 15,
-        "after_minutes": 0
+        "after_minutes": 15
       },
       "options": {
         "product": "RadarOnly_QPE_01H_00.00",
@@ -131,7 +131,7 @@
       "default_variance": 0.1,
       "assimilation_window": {
         "before_minutes": 120,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
@@ -164,7 +164,7 @@
       "default_variance": 0.2,
       "assimilation_window": {
         "before_minutes": 75,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
@@ -199,7 +199,7 @@
       "default_variance": 0.2,
       "assimilation_window": {
         "before_minutes": 90,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
@@ -233,7 +233,7 @@
       "default_variance": 0.2,
       "assimilation_window": {
         "before_minutes": 75,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
@@ -264,7 +264,7 @@
       "default_variance": 0.2,
       "assimilation_window": {
         "before_minutes": 60,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "endpoint": "https://madis-data.ncep.noaa.gov",
@@ -315,7 +315,7 @@
       "default_variance": 0.2,
       "assimilation_window": {
         "before_minutes": 75,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "station_list_endpoint": "https://www.ndbc.noaa.gov/activestations.xml",
@@ -349,7 +349,7 @@
       "default_variance": 0.2,
       "assimilation_window": {
         "before_minutes": 30,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "radar_ids": ["KABR", "KAMA", "KATL", "KBOU", "KBUF", "KBYX", "KDGX", "KDVN", "KEWX", "KGRR", "KJAX", "KLWX", "KMPX", "KOKX", "KRTX", "KSLC", "KTLX"],
@@ -403,7 +403,7 @@
       "default_variance": 0.2,
       "assimilation_window": {
         "before_minutes": 180,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "cmr_endpoint": "https://cmr.earthdata.nasa.gov/search/granules.json",
@@ -435,7 +435,7 @@
       "default_variance": 0.3,
       "assimilation_window": {
         "before_minutes": 90,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "product": "ABI-L2-DMWF",

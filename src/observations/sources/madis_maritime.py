@@ -24,6 +24,7 @@ from ._madis_archive import (
 )
 from ._normalization import surface_normalization_stats
 from ._point_common import (
+    nearest_time_key,
     normalized_point_arrays,
     resolve_error_stddevs,
     save_point_observations,
@@ -258,9 +259,20 @@ def prepare_madis_maritime_observations(
                     "platform": int(platform[index]),
                     "values": report_values,
                 }
-                key = (station, int(observed.timestamp()))
+                key = station or (
+                    f"anonymous:{int(platform[index])}:"
+                    f"{float(latitudes[index]):.4f}:{float(longitudes[index]):.4f}"
+                )
                 existing = selected.get(key)
-                if existing is None or receipt > existing["received"]:
+                if existing is None or nearest_time_key(
+                    observed,
+                    analysis,
+                    receipt,
+                ) < nearest_time_key(
+                    existing["time"],
+                    analysis,
+                    existing["received"],
+                ):
                     selected[key] = report
     reports = list(selected.values())
     if not reports:
@@ -336,7 +348,7 @@ def prepare_madis_maritime_observations(
                 str(key): value for key, value in times_by_channel.items()
             },
             "time_policy": (
-                "observation_in_window_and_received_no_later_than_analysis"
+                "nearest_to_analysis_per_station_in_window_and_received_no_later_than_analysis"
             ),
             "madis_qc_rejected_descriptors": sorted(_REJECTED_QC),
             "normalization_file": str(normalization_path),

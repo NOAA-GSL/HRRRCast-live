@@ -37,6 +37,7 @@ from ._madis_archive import (
     find_local_hourly_archive,
 )
 from ._normalization import surface_normalization_stats
+from ._point_common import nearest_time_key
 
 
 LOGGER = logging.getLogger(__name__)
@@ -378,15 +379,20 @@ def _read_reports(
                         "total_column_pwv_cm": float(pwv[index]) if np.isfinite(pwv[index]) and pwv[index] >= 0.0 else None,
                     }
                     previous = selected.get(identity)
-                    ordering = (observation_time, received_time or observation_time)
+                    ordering = nearest_time_key(
+                        observation_time,
+                        analysis,
+                        received_time or observation_time,
+                    )
                     if previous is None:
                         selected[identity] = record
                     else:
-                        previous_ordering = (
+                        previous_ordering = nearest_time_key(
                             previous["observation_time"],
+                            analysis,
                             previous["received_time"] or previous["observation_time"],
                         )
-                        if ordering > previous_ordering:
+                        if ordering < previous_ordering:
                             selected[identity] = record
 
     provenance = {
@@ -569,7 +575,7 @@ def prepare_madis_mesonet_observations(
             "madis_qc_rejected_descriptors": sorted(_REJECTED_QC),
             "gps_met": gps_met,
             "normalization_file": str(normalization_path),
-            "time_selection": "newest_per_provider_station_received_before_window_end",
+            "time_selection": "nearest_to_analysis_per_provider_station_received_before_window_end",
         },
     )
     observations = PointObservationSet(metadata, locations, values, variances)

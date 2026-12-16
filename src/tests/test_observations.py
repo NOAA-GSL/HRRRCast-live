@@ -170,7 +170,7 @@ class ObservationConfigTest(unittest.TestCase):
         self.assertTrue(mrms.enabled)
         self.assertEqual(mrms.source_type, "mrms")
         self.assertEqual(mrms.representation.value, "dense")
-        self.assertEqual(mrms.assimilation_window.after_minutes, 0)
+        self.assertEqual(mrms.assimilation_window.after_minutes, 15)
         self.assertEqual(
             mrms.options["product"], "MergedReflectivityQCComposite_00.50"
         )
@@ -192,7 +192,9 @@ class ObservationConfigTest(unittest.TestCase):
                 "madis_acars",
                 "madis_maritime",
                 "madis_profiler",
+                "ndbc",
                 "nexrad_vwp",
+                "ascat",
                 "goes_winds",
             },
         )
@@ -651,7 +653,7 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
 
 class MetarSourceTest(unittest.TestCase):
     @staticmethod
-    def config(**options) -> ObservationSourceConfig:
+    def config(*, after_minutes: int = 0, **options) -> ObservationSourceConfig:
         merged_options = {
             "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"],
             "error_stddevs": {
@@ -675,7 +677,7 @@ class MetarSourceTest(unittest.TestCase):
             enabled=True,
             assimilation_window=AssimilationWindowConfig(
                 before_minutes=75,
-                after_minutes=0,
+                after_minutes=after_minutes,
             ),
             options=merged_options,
         )
@@ -696,31 +698,58 @@ class MetarSourceTest(unittest.TestCase):
             **values,
         }
 
-    def test_causal_selection_uses_newest_received_report_per_station(self) -> None:
+    def test_causal_selection_uses_nearest_report_per_station(self) -> None:
         analysis = datetime(2024, 5, 6, 23, tzinfo=timezone.utc)
         reports = [
             self.report(
                 "KAAA",
-                datetime(2024, 5, 6, 22, 30, tzinfo=timezone.utc),
-                datetime(2024, 5, 6, 22, 33, tzinfo=timezone.utc),
+                datetime(2024, 5, 6, 22, 55, tzinfo=timezone.utc),
+                datetime(2024, 5, 6, 22, 56, tzinfo=timezone.utc),
                 temp=10.0,
             ),
             self.report(
                 "KAAA",
-                datetime(2024, 5, 6, 22, 55, tzinfo=timezone.utc),
-                datetime(2024, 5, 6, 22, 58, tzinfo=timezone.utc),
+                datetime(2024, 5, 6, 23, 25, tzinfo=timezone.utc),
+                datetime(2024, 5, 6, 23, 26, tzinfo=timezone.utc),
                 temp=11.0,
             ),
             self.report(
                 "KBBB",
                 datetime(2024, 5, 6, 22, 57, tzinfo=timezone.utc),
-                datetime(2024, 5, 6, 23, 1, tzinfo=timezone.utc),
+                datetime(2024, 5, 6, 23, 31, tzinfo=timezone.utc),
                 temp=12.0,
             ),
         ]
-        selected = select_metar_reports(reports, analysis, self.config())
+        selected = select_metar_reports(
+            reports,
+            analysis,
+            self.config(after_minutes=30),
+        )
         self.assertEqual([report["icaoId"] for report in selected], ["KAAA"])
-        self.assertEqual(selected[0]["temp"], 11.0)
+        self.assertEqual(selected[0]["temp"], 10.0)
+
+    def test_nearest_selection_prefers_earlier_observation_on_equal_distance(self) -> None:
+        analysis = datetime(2024, 5, 6, 23, tzinfo=timezone.utc)
+        reports = [
+            self.report(
+                "KAAA",
+                datetime(2024, 5, 6, 22, 55, tzinfo=timezone.utc),
+                datetime(2024, 5, 6, 22, 56, tzinfo=timezone.utc),
+                temp=10.0,
+            ),
+            self.report(
+                "KAAA",
+                datetime(2024, 5, 6, 23, 5, tzinfo=timezone.utc),
+                datetime(2024, 5, 6, 23, 6, tzinfo=timezone.utc),
+                temp=11.0,
+            ),
+        ]
+        selected = select_metar_reports(
+            reports,
+            analysis,
+            self.config(after_minutes=30),
+        )
+        self.assertEqual(selected[0]["temp"], 10.0)
 
     def test_wind_components_follow_meteorological_convention(self) -> None:
         eastward, northward = wind_components(10.0, 270.0)

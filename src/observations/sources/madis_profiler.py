@@ -29,7 +29,11 @@ from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc
 from ._normalization import pressure_normalization_stats
-from ._point_common import normalized_point_arrays, resolve_error_stddevs
+from ._point_common import (
+    nearest_time_key,
+    normalized_point_arrays,
+    resolve_error_stddevs,
+)
 from ._madis_archive import (
     download_hourly_archive,
     explicit_archive_file,
@@ -135,10 +139,10 @@ def _qc_values(dataset: xr.Dataset, name: str, shape: tuple[int, ...]) -> np.nda
     return values.astype("U1")
 
 
-def _read_latest_profiles(paths: Sequence[Path], analysis: datetime, config: ObservationSourceConfig) -> list[dict[str, object]]:
+def _read_nearest_profiles(paths: Sequence[Path], analysis: datetime, config: ObservationSourceConfig) -> list[dict[str, object]]:
     start = analysis - timedelta(minutes=config.assimilation_window.before_minutes)
     end = analysis + timedelta(minutes=config.assimilation_window.after_minutes)
-    latest: dict[str, dict[str, object]] = {}
+    nearest: dict[str, dict[str, object]] = {}
     for path in paths:
         with xr.open_dataset(path, decode_times=False, mask_and_scale=True) as dataset:
             required = {"observationTime", "providerId", "latitude", "longitude", "elevation", "levels", "uComponent", "vComponent"}
@@ -180,10 +184,13 @@ def _read_latest_profiles(paths: Sequence[Path], analysis: datetime, config: Obs
                     "v_qc": v_qc[index],
                     "station_type": int(station_types[index]),
                 }
-                previous = latest.get(station)
-                if previous is None or observed > previous["time"]:
-                    latest[station] = record
-    return list(latest.values())
+                previous = nearest.get(station)
+                if previous is None or nearest_time_key(
+                    observed,
+                    analysis,
+                ) < nearest_time_key(previous["time"], analysis):
+                    nearest[station] = record
+    return [nearest[key] for key in sorted(nearest)]
 
 
 def prepare_madis_profiler_observations(
@@ -219,7 +226,7 @@ def prepare_madis_profiler_observations(
     )
 
     analysis = as_utc(analysis_time)
-    profiles = _read_latest_profiles(asset.paths, analysis, config)
+    profiles = _read_nearest_profiles(asset.paths, analysis, config)
     if not profiles:
         raise ValueError("No MADIS profiler records are in the assimilation window.")
     grid_latitudes, grid_longitudes = load_hrrr_grid(hrrr_grid_path)

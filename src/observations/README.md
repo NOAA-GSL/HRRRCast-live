@@ -211,7 +211,7 @@ METAR, MADIS radiosonde, MADIS mesonet, MADIS ACARS, MADIS maritime, MADIS profi
 <base_dir>/<YYYYMMDD>/<HH>/awc_metar_<YYYYMMDDTHHMMSSZ>.json
 ```
 
-For AWC, preparation requires both the METAR observation time (`obsTime`) and, by default, the AWC receipt time (`receiptTime`). A report is eligible only when its observation time is inside the configured window and its receipt time is no later than the end of that window. The newest eligible report per station is retained. This prevents retrospective assimilation from using an AWC report that had not arrived by the operational cutoff.
+For AWC, preparation requires both the METAR observation time (`obsTime`) and, by default, the AWC receipt time (`receiptTime`). A report is eligible only when its observation time is inside the configured window and its receipt time is no later than the end of that window. The eligible report nearest to analysis time is retained for each station; an equal-distance tie prefers the earlier observation. This prevents retrospective assimilation from using an AWC report that had not arrived by the operational cutoff.
 
 The AWC Data API retains only the previous 30 days. When an uncached analysis falls outside that window and `historical_fallback_enabled` is true, retrieval uses the IEM archive instead of retrying AWC. IEM's API permits an all-station request of up to 24 hours, so the configured assimilation window must remain below that limit. IEM does not preserve the original feed receipt timestamp; historical reports use observation time as an estimated receipt time and record that limitation in the cache and prepared metadata. This is suitable for retrospective experiments but cannot provide the same report-arrival causality guarantee as AWC. Existing cached responses remain usable regardless of age.
 
@@ -250,7 +250,7 @@ MADIS commonly receives only part of a radiosonde cycle by roughly HH+54 minutes
 
 Preparation currently reads mandatory-level pressure, temperature, dewpoint, geopotential height, wind direction, and wind speed. MADIS descriptor values `X`, `Q`, and `B` are rejected. Other descriptors, including untested (`Z`) and interpolated (`I`) values, remain eligible; deployments requiring stricter QC should tighten this policy before production use.
 
-For each station, the newest sounding inside the configured window is retained. MADIS pressure is converted according to its unit metadata to the model level convention in hPa. In the archived MADIS NetCDF files, `tdMan` is dewpoint depression in kelvin rather than dewpoint temperature, so dewpoint is derived as `tpMan - tdMan`. Temperature, height, dewpoint-derived specific humidity, and meteorological wind components are linearly interpolated in log pressure to the model's 20 pressure levels. Interpolation is omitted when the surrounding pressure gap exceeds `maximum_interpolation_gap_hpa`, and no vertical extrapolation is performed. Dewpoint is converted to specific humidity in kg/kg using vapor pressure and observed pressure. Wind is converted to eastward/northward metres per second.
+For each station, the sounding nearest to analysis time inside the configured window is retained; an equal-distance tie prefers the earlier sounding. MADIS pressure is converted according to its unit metadata to the model level convention in hPa. In the archived MADIS NetCDF files, `tdMan` is dewpoint depression in kelvin rather than dewpoint temperature, so dewpoint is derived as `tpMan - tdMan`. Temperature, height, dewpoint-derived specific humidity, and meteorological wind components are linearly interpolated in log pressure to the model's 20 pressure levels. Interpolation is omitted when the surrounding pressure gap exceeds `maximum_interpolation_gap_hpa`, and no vertical extrapolation is performed. Dewpoint is converted to specific humidity in kg/kg using vapor pressure and observed pressure. Wind is converted to eastward/northward metres per second.
 
 The model channel index is computed from its variable-major pressure layout: `UGRD`, `VGRD`, `VVEL`, `TMP`, `HGT`, and `SPFH`, each with all 20 levels. Those pressure levels are fixed by `observations.channels.PRESSURE_LEVELS_HPA` rather than duplicated in source configuration. Radiosondes do not populate `VVEL`. Values are normalized with per-variable, per-level training statistics. Configured physical-space error standard deviations are divided by the corresponding training standard deviation and squared before storage. Metadata preserves stations, sounding times, levels, variables, interpolation policy, source URLs, and QC policy.
 
@@ -289,7 +289,8 @@ The default-enabled `madis_profiler` source reads the verified public MADIS
 path `LDAD/profiler/netCDF/YYYYMMDD_HH00.gz` from the finalized archive or
 rolling real-time tree. Hourly files contain
 integrated boundary-layer, UHF/VHF, and sodar profiles. Preparation selects the
-newest profile per station, rejects MADIS summary descriptors `X`, `Q`, `B`,
+profile nearest to analysis time per station, with earlier profiles winning
+equal-distance ties, rejects MADIS summary descriptors `X`, `Q`, `B`,
 and `k`, converts native U/V from knots to m/s, and maps the station to
 fractional HRRR coordinates.
 

@@ -57,7 +57,8 @@ def _epoch(minute: int) -> float:
 
 
 def _write_mesonet(path: Path) -> None:
-    # A has two reports; the newer one must win. B is restricted, C fails
+    # A has two reports equally distant from analysis; the earlier one must
+    # win. B is restricted, C fails
     # temperature QC, and D was received after the causal window end.
     dataset = xr.Dataset(
         {
@@ -201,12 +202,12 @@ class MadisMesonetTest(unittest.TestCase):
             restored = PointObservationSet.load_npz(output_path)
             self.assertEqual(result.channels, (121, 123, 124, 125, 128))
             self.assertEqual(restored.channels, result.channels)
-            # Newest GPSMET/A1 report wins; restricted B and late D are excluded.
-            np.testing.assert_allclose(result.values[123], [[2.0]])
-            np.testing.assert_allclose(result.values[128], [[1.0]])
-            np.testing.assert_allclose(result.values[124], [[5.0]], atol=1e-6)
+            # Earlier equidistant GPSMET/A1 report wins; restricted B and late D are excluded.
+            np.testing.assert_allclose(result.values[123], [[1.8]])
+            np.testing.assert_allclose(result.values[128], [[0.8]])
+            np.testing.assert_allclose(result.values[124], [[4.0]], atol=1e-6)
             np.testing.assert_allclose(result.values[125], [[0.0]], atol=1e-5)
-            np.testing.assert_allclose(result.values[121], [[0.0]])
+            np.testing.assert_allclose(result.values[121], [[-0.1]])
             np.testing.assert_allclose(result.locations[123], [[10.0, 20.0, 20.0]])
 
             attributes = result.metadata.attributes
@@ -218,7 +219,7 @@ class MadisMesonetTest(unittest.TestCase):
             gps_met = attributes["gps_met"]
             self.assertFalse(gps_met["mapped_to_model_channel"])
             self.assertIn("not pressure-level specific humidity", gps_met["mapping_note"])
-            self.assertAlmostEqual(gps_met["records"][0]["total_column_pwv_cm"], 2.3, places=5)
+            self.assertAlmostEqual(gps_met["records"][0]["total_column_pwv_cm"], 2.1, places=5)
             self.assertNotIn("SPFH", attributes["channel_indices"])
 
     def test_column_pwv_cannot_be_configured_as_spfh(self) -> None:

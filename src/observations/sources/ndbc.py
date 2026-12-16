@@ -4,7 +4,7 @@ Station metadata are obtained from the NDBC active-stations feed and standard
 meteorological observations from the public ``realtime2`` feed, with yearly
 historical-file fallback for analysis times outside its retention period.
 Retrieval writes a self-describing JSON cache atomically. Preparation selects
-the newest observation per station inside the configured, inclusive assimilation window,
+the nearest observation to analysis time per station inside the configured, inclusive assimilation window,
 applies conservative physical range checks, projects stations to fractional
 HRRR coordinates, and emits a :class:`PointObservationSet`.
 
@@ -44,6 +44,7 @@ from ..schema import (
     parse_datetime,
 )
 from ._normalization import surface_normalization_stats
+from ._point_common import nearest_time_key
 
 
 LOGGER = logging.getLogger(__name__)
@@ -361,11 +362,11 @@ def select_ndbc_reports(
     analysis_time: datetime,
     config: ObservationSourceConfig,
 ) -> list[dict[str, Any]]:
-    """Keep the newest report per station in the inclusive causal window."""
+    """Keep the nearest report to analysis per station in the inclusive window."""
     analysis = as_utc(analysis_time)
     start = analysis - timedelta(minutes=config.assimilation_window.before_minutes)
     end = analysis + timedelta(minutes=config.assimilation_window.after_minutes)
-    selected: dict[str, tuple[datetime, dict[str, Any]]] = {}
+    selected: dict[str, tuple[tuple[object, ...], dict[str, Any]]] = {}
     for raw_report in reports:
         report = dict(raw_report)
         station_id = str(report.get("station_id", "")).strip().upper()
@@ -377,9 +378,10 @@ def select_ndbc_reports(
             continue
         if not start <= observed_at <= end:
             continue
+        selection_key = nearest_time_key(observed_at, analysis)
         previous = selected.get(station_id)
-        if previous is None or observed_at > previous[0]:
-            selected[station_id] = (observed_at, report)
+        if previous is None or selection_key < previous[0]:
+            selected[station_id] = (selection_key, report)
     return [selected[key][1] for key in sorted(selected)]
 
 
@@ -832,7 +834,7 @@ def prepare_ndbc_observations(
             "channel_indices": {name: channels[name] for name in variables},
             "records_by_channel": records_by_channel,
             "normalization_file": str(normalization_path),
-            "time_selection": "newest_per_station_inside_inclusive_assimilation_window",
+            "time_selection": "nearest_to_analysis_per_station_inside_inclusive_assimilation_window",
             "causality_note": (
                 f"NDBC {cache.get('retrieval_mode', 'realtime')} data supplies "
                 "observation times but not receipt times; no observation later "

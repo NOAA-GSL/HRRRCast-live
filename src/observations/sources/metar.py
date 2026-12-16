@@ -4,8 +4,8 @@ Recent decoded reports come from the NOAA Aviation Weather Center Data API;
 older reports fall back to the Iowa Environmental Mesonet ASOS archive.
 Preparation keeps reports observed inside the configured assimilation window.
 AWC receipt timestamps enforce operational causality, while IEM reports use the
-observation time as an explicitly documented receipt-time estimate. The newest
-eligible report per station is converted to model units, projected to fractional
+observation time as an explicitly documented receipt-time estimate. The nearest
+eligible report to analysis time per station is converted to model units, projected to fractional
 HRRR grid coordinates, normalized, and serialized as a
 :class:`~observations.schema.PointObservationSet`.
 """
@@ -43,6 +43,7 @@ from ..schema import (
     parse_datetime,
 )
 from ._normalization import surface_normalization_stats
+from ._point_common import nearest_time_key
 
 
 LOGGER = logging.getLogger(__name__)
@@ -456,7 +457,7 @@ def select_metar_reports(
     analysis_time: datetime,
     config: ObservationSourceConfig,
 ) -> list[dict[str, Any]]:
-    """Select the newest causally available report for every ICAO station."""
+    """Select the nearest causally available report for every ICAO station."""
     analysis = as_utc(analysis_time)
     window_start = analysis - timedelta(
         minutes=config.assimilation_window.before_minutes
@@ -465,7 +466,7 @@ def select_metar_reports(
         minutes=config.assimilation_window.after_minutes
     )
     require_receipt = bool(config.options.get("require_receipt_time", True))
-    selected: dict[str, tuple[datetime, datetime, dict[str, Any]]] = {}
+    selected: dict[str, tuple[tuple[object, ...], dict[str, Any]]] = {}
 
     for raw_report in reports:
         report = dict(raw_report)
@@ -487,12 +488,16 @@ def select_metar_reports(
         if receipt_time > window_end:
             continue
 
+        selection_key = nearest_time_key(
+            observation_time,
+            analysis,
+            receipt_time,
+        )
         previous = selected.get(station_id)
-        candidate = (observation_time, receipt_time, report)
-        if previous is None or candidate[:2] > previous[:2]:
-            selected[station_id] = candidate
+        if previous is None or selection_key < previous[0]:
+            selected[station_id] = (selection_key, report)
 
-    return [selected[key][2] for key in sorted(selected)]
+    return [selected[key][1] for key in sorted(selected)]
 
 
 def wind_components(
@@ -766,9 +771,9 @@ def prepare_metar_observations(
                 "AWC visib/IEM vsby statute miles converted to metres, then log1p"
             ),
             "time_selection": (
-                "newest_per_station_with_estimated_receipt_at_observation_time"
+                "nearest_to_analysis_per_station_with_estimated_receipt_at_observation_time"
                 if asset.provider == "Iowa Environmental Mesonet ASOS archive"
-                else "newest_per_station_with_receipt_before_window_end"
+                else "nearest_to_analysis_per_station_with_receipt_before_window_end"
             ),
         },
     )

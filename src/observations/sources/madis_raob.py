@@ -27,7 +27,11 @@ from ..schema import (
     format_utc,
 )
 from ._normalization import pressure_normalization_stats
-from ._point_common import normalized_point_arrays, resolve_error_stddevs
+from ._point_common import (
+    nearest_time_key,
+    normalized_point_arrays,
+    resolve_error_stddevs,
+)
 from ._madis_archive import (
     download_hourly_archive,
     explicit_archive_file,
@@ -284,7 +288,10 @@ def _read_soundings(
                         record["tpManValid"]
                     )
                 previous = selected.get(station_id)
-                if previous is None or observation_time > previous["time"]:
+                if previous is None or nearest_time_key(
+                    observation_time,
+                    analysis,
+                ) < nearest_time_key(previous["time"], analysis):
                     selected[station_id] = record
     return [selected[key] for key in sorted(selected)]
 
