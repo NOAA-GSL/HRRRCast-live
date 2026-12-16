@@ -201,11 +201,20 @@ def download_observations(
             )
             continue
         assets[source_config.source_id] = asset
-        LOGGER.info(
-            "%s observation available at %s",
-            source_config.source_id,
-            asset.path,
-        )
+        asset_paths = tuple(getattr(asset, "paths", ()))
+        if asset_paths:
+            LOGGER.info(
+                "%s observation available in %d raw file(s): %s",
+                source_config.source_id,
+                len(asset_paths),
+                ", ".join(str(path) for path in asset_paths),
+            )
+        else:
+            LOGGER.info(
+                "%s observation available at %s",
+                source_config.source_id,
+                asset.path,
+            )
     return assets
 
 

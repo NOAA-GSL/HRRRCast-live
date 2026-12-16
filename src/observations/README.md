@@ -51,7 +51,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | File | Responsibility |
 | --- | --- |
 | `config.py` | Validated dataclasses for assimilation windows, individual sources, and the complete pipeline configuration. |
-| `default_config.json` | Default source catalog. GOES ABI, MRMS reflectivity, MRMS QPE, METAR, MADIS radiosonde, MADIS mesonet, MADIS ACARS, MADIS maritime, MADIS profiler, NEXRAD VWP, and GOES winds are enabled; NDBC and ASCAT are disabled. |
+| `default_config.json` | Default source catalog. All listed sources are enabled by default; each remains optional unless `required` is set. |
 | `schema.py` | Canonical metadata, point, and dense observation objects plus versioned compressed-NPZ serialization. |
 | `grids.py` | Shared HRRR grid loading, point latitude/longitude to fractional `(y, x)` conversion, longitude normalization, and xESMF dense-regridding helpers. |
 | `sources/goes.py` | GOES scan discovery/download, geolocation, HRRR regridding, normalization, and dense NPZ creation. |
@@ -112,7 +112,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | `enabled` | Whether the source is processed by default and considered by the forecast. Use one or more `--source` arguments to override the default CLI selection. |
 | `required` | If true, missing prepared data causes DA to fail. If false, the source is skipped with a warning. |
 | `default_variance` | Optional positive observation-error **variance**, in the same normalized/model space as the prepared values. Source preparation may store spatially varying variances instead. |
-| `assimilation_window` | Allowed minutes before and after analysis time. MRMS defaults to a strictly pre-analysis window. |
+| `assimilation_window` | Allowed observation-valid-time minutes before and after analysis time. |
 | `options` | Source-specific, JSON-serializable settings. |
 
 Validation rejects unsupported schema versions, duplicate IDs, negative windows, non-positive variances, and non-JSON-serializable options.
@@ -137,8 +137,8 @@ The default MRMS entry uses:
 
 - `MergedReflectivityQCComposite_00.50` composite reflectivity.
 - `RadarQualityIndex_00.00` (RQI) quality when a matching product is available.
-- A 15-minute lookback and zero minutes after analysis time.
-- An analysis-time availability cutoff. Objects whose publication metadata is later than the cutoff are rejected during retrospective replay.
+- A symmetric 15-minute window around analysis time.
+- A publication cutoff 30 minutes after analysis. Objects published later are rejected during retrospective replay.
 - Nearest-neighbor regridding to preserve reflectivity extrema and coverage boundaries.
 - `-99 dBZ` as valid radar coverage with no echo, converted to `clear_air_floor_dbz` before normalization.
 - `-999` as missing/no usable coverage, excluded by `valid_mask`.
@@ -153,7 +153,7 @@ The separate `mrms_qpe` dense source is enabled by default and uses:
 
 - `RadarOnly_QPE_01H_00.00` as the one-hour accumulated precipitation product.
 - `RadarAccumulationQualityIndex_01H_00.00` when a matching quality grid is available.
-- A 15-minute causal lookback, bilinear regridding, and the same publication-time cutoff policy as reflectivity.
+- A symmetric 15-minute window, bilinear regridding, and the same T+30 publication-time cutoff policy as reflectivity.
 - Nonnegative precipitation in millimetres; negative MRMS sentinel values are invalid, while zero is a valid dry observation.
 - The model's `log1p` APCP transform before normalization with the training `APCP` statistics.
 
@@ -199,7 +199,7 @@ Values and variances must be finite at valid pixels, and valid-pixel variances m
 
 Channel indices must be non-negative integers. Every channel must have matching locations, values, and positive variances, and all channels must share a batch size.
 
-METAR, MADIS radiosonde, MADIS mesonet, MADIS ACARS, MADIS maritime, MADIS profiler, NEXRAD VWP, and GOES winds are canonical point sources enabled by default. NDBC and ASCAT are present in the default catalog but disabled. The forecast generically loads `<source_id>_obs.npz` for every enabled point source, validates its source ID, analysis time, normalization flag, channels, and batch size, then merges locations, values, and stored per-observation variances before constructing the selected observation operator (`index`, `interp`, or `neighborhood`) and corresponding adjoint.
+METAR, MADIS radiosonde, MADIS mesonet, MADIS ACARS, MADIS maritime, MADIS profiler, NDBC, NEXRAD VWP, ASCAT, and GOES winds are canonical point sources enabled by default. The forecast generically loads `<source_id>_obs.npz` for every enabled point source, validates its source ID, analysis time, normalization flag, channels, and batch size, then merges locations, values, and stored per-observation variances before constructing the selected observation operator (`index`, `interp`, or `neighborhood`) and corresponding adjoint.
 
 ## NOAA AWC METAR processing
 
@@ -342,11 +342,10 @@ mapped to the existing surface channels; meteorological wind-from direction is
 converted to U/V.
 
 Reports must be observed inside the assimilation window and have
-`timeReceived` no later than the analysis time. MADIS descriptor values `X`,
+`timeReceived` no later than the end of that window. MADIS descriptor values `X`,
 `Q`, `B`, and `k` are rejected. The source is enabled by default, while NDBC is
-disabled because portions of the feeds overlap. Enabling both should be done
-only with operational cross-source duplicate handling and calibrated maritime
-errors.
+also enabled. Because portions of the feeds overlap, using both should include
+operational cross-source duplicate handling and calibrated maritime errors.
 
 ## GOES-R Derived Motion Winds processing
 
@@ -433,7 +432,7 @@ GOES is used as dense prior-network guidance. Point-source adapters supply spars
 
 ### 1. Causal product selection and download
 
-`download_nearest_mrms()` searches the public `noaa-mrms-pds` bucket for reflectivity objects inside the asymmetric source window. The default window ends at analysis time. If S3 publication metadata is available, objects published after the configured availability cutoff are rejected. The nearest RQI object within `quality_time_tolerance_seconds` is downloaded alongside reflectivity.
+`download_nearest_mrms()` searches the public `noaa-mrms-pds` bucket for reflectivity objects inside the configured source window. The default window is symmetric about analysis time. Objects published after the T+30 availability cutoff are rejected. The nearest RQI object within `quality_time_tolerance_seconds` is downloaded alongside reflectivity.
 
 Cached size-matching files are reused. New downloads use `.part` files, size checks, atomic renames, and configured retries. Both raw files are placed under `<base_dir>/<YYYYMMDD>/<HH>/`.
 

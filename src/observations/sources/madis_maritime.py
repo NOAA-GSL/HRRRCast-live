@@ -220,7 +220,7 @@ def prepare_madis_maritime_observations(
                     continue
                 observed = datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
                 receipt = datetime.fromtimestamp(float(received[index]), tz=timezone.utc)
-                if not start <= observed <= end or receipt > analysis:
+                if not start <= observed <= end or receipt > end:
                     continue
                 if not np.isfinite(latitudes[index]) or not np.isfinite(
                     longitudes[index]
@@ -348,7 +348,7 @@ def prepare_madis_maritime_observations(
                 str(key): value for key, value in times_by_channel.items()
             },
             "time_policy": (
-                "nearest_to_analysis_per_station_in_window_and_received_no_later_than_analysis"
+                "nearest_to_analysis_per_station_in_window_and_received_no_later_than_window_end"
             ),
             "madis_qc_rejected_descriptors": sorted(_REJECTED_QC),
             "normalization_file": str(normalization_path),

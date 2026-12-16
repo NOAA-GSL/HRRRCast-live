@@ -20,6 +20,7 @@ from ..grids import (
     regrid_masked,
 )
 from ..schema import DenseObservationSet, ObservationKind, ObservationMetadata
+from ._availability import availability_cutoff
 from .goes import ObjectStore
 from ._normalization import surface_normalization_stats
 from .mrms import (
@@ -98,14 +99,7 @@ def download_nearest_mrms_qpe(
         filesystem = s3fs.S3FileSystem(anon=True)
 
     analysis_time_naive = _as_utc_naive(analysis_time)
-    cutoff_minutes = float(
-        options.get("availability_cutoff_minutes_before_analysis", 0.0)
-    )
-    if cutoff_minutes < 0.0:
-        raise ValueError(
-            "availability_cutoff_minutes_before_analysis must be non-negative."
-        )
-    availability_cutoff = analysis_time_naive - timedelta(minutes=cutoff_minutes)
+    publication_cutoff = availability_cutoff(analysis_time_naive, options)
     product = str(options.get("product", _DEFAULT_PRODUCT))
     object_key, observation_time, publication_time = find_nearest_product(
         filesystem,
@@ -113,7 +107,7 @@ def download_nearest_mrms_qpe(
         product=product,
         before_minutes=config.assimilation_window.before_minutes,
         after_minutes=config.assimilation_window.after_minutes,
-        availability_cutoff=availability_cutoff,
+        availability_cutoff=publication_cutoff,
         require_publication_time=bool(options.get("require_publication_time", False)),
     )
     output_directory = Path(output_directory)
@@ -143,7 +137,7 @@ def download_nearest_mrms_qpe(
                     product=str(quality_product),
                     before_minutes=tolerance_minutes,
                     after_minutes=tolerance_minutes,
-                    availability_cutoff=availability_cutoff,
+                    availability_cutoff=publication_cutoff,
                     require_publication_time=bool(
                         options.get("require_publication_time", False)
                     ),

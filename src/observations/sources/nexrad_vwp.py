@@ -48,6 +48,7 @@ from ..schema import (
     format_utc,
     parse_datetime,
 )
+from ._availability import availability_cutoff
 from ._normalization import pressure_normalization_stats
 from ._point_common import normalized_point_arrays, resolve_error_stddevs
 
@@ -621,21 +622,16 @@ def download_nexrad_vwp(
     attempts = int(config.options.get("download_attempts", 3))
     retry_seconds = float(config.options.get("download_retry_seconds", 5.0))
     timeout_seconds = float(config.options.get("request_timeout_seconds", 30.0))
-    cutoff_minutes = float(
-        config.options.get("availability_cutoff_minutes_before_analysis", 0.0)
-    )
     if (
         attempts < 1
         or not np.isfinite(retry_seconds)
         or retry_seconds < 0.0
         or not np.isfinite(timeout_seconds)
         or timeout_seconds <= 0.0
-        or not np.isfinite(cutoff_minutes)
-        or cutoff_minutes < 0.0
     ):
         raise ValueError(
-            "NEXRAD VWP retry delays and availability cutoffs must be finite and "
-            "non-negative; request_timeout_seconds must be finite and positive."
+            "NEXRAD VWP retry delays must be finite and non-negative; "
+            "request_timeout_seconds must be finite and positive."
         )
     if filesystem is None:
         backend = str(config.options.get("object_store_backend", "https")).lower()
@@ -649,7 +645,7 @@ def download_nexrad_vwp(
             )
 
     analysis = as_utc(analysis_time)
-    cutoff = analysis - timedelta(minutes=cutoff_minutes)
+    cutoff = availability_cutoff(analysis, config.options)
     require_publication = bool(config.options.get("require_publication_time", True))
     allow_partial = bool(config.options.get("allow_partial_radars", True))
     selected: list[_Candidate] = []

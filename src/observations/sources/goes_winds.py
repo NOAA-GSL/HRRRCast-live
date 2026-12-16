@@ -32,6 +32,7 @@ from ..schema import (
     as_utc,
     format_utc,
 )
+from ._availability import availability_cutoff, publication_time
 from ._normalization import pressure_normalization_stats
 from .goes import operational_satellite, satellite_from_path, scan_start_from_path
 
@@ -127,6 +128,8 @@ def find_nearest_wind_files(
     before_minutes: int,
     after_minutes: int,
     allow_partial_bands: bool = False,
+    publication_cutoff: datetime | None = None,
+    require_publication_time: bool = False,
 ) -> tuple[tuple[str, ...], datetime]:
     """Select the closest scan containing configured DMW band files."""
     analysis = _as_utc_naive(analysis_time)
@@ -150,8 +153,24 @@ def find_nearest_wind_files(
                 band = band_from_path(path)
             except ValueError:
                 continue
-            if start <= scan_time <= end and band in requested:
-                candidates.setdefault(scan_time, {})[band] = path
+            if not (start <= scan_time <= end and band in requested):
+                continue
+            published = None
+            if publication_cutoff is not None or require_publication_time:
+                try:
+                    info = filesystem.info(path)
+                except (FileNotFoundError, OSError):
+                    continue
+                published = publication_time(info, reference=analysis)
+            if require_publication_time and published is None:
+                continue
+            if (
+                publication_cutoff is not None
+                and published is not None
+                and published > publication_cutoff
+            ):
+                continue
+            candidates.setdefault(scan_time, {})[band] = path
 
     eligible = [
         (scan_time, found)
@@ -209,6 +228,14 @@ def download_goes_winds(
         before_minutes=config.assimilation_window.before_minutes,
         after_minutes=config.assimilation_window.after_minutes,
         allow_partial_bands=bool(options.get("allow_partial_bands", False)),
+        publication_cutoff=availability_cutoff(
+            as_utc(analysis_time).replace(tzinfo=None),
+            options,
+            default_before_minutes=None,
+        ),
+        require_publication_time=bool(
+            options.get("require_publication_time", False)
+        ),
     )
     attempts = int(options.get("download_attempts", 3))
     retry_seconds = float(options.get("download_retry_seconds", 5.0))

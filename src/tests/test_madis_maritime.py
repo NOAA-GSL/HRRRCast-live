@@ -25,10 +25,10 @@ UTC = timezone.utc
 ANALYSIS = datetime(2024, 5, 6, 23, 30, tzinfo=UTC)
 
 
-def config() -> ObservationSourceConfig:
+def config(after_minutes: int = 0) -> ObservationSourceConfig:
     return ObservationSourceConfig(
         source_id="madis_maritime", source_type="madis_maritime", representation=ObservationKind.POINT,
-        assimilation_window=AssimilationWindowConfig(75, 0),
+        assimilation_window=AssimilationWindowConfig(75, after_minutes),
         options={"dataset_path": "point/maritime/netcdf", "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
                  "error_stddevs": {"MSLMA": 150, "T2M": 1.2, "D2M": 1.8, "UGRD10M": 2.5, "VGRD10M": 2.5},
                  "surface_level": 20, "download_attempts": 1, "download_retry_seconds": 0},
@@ -73,6 +73,35 @@ class MadisMaritimeTest(unittest.TestCase):
             np.testing.assert_allclose(observations.values[123], [[145.0]])
             self.assertEqual(observations.metadata.attributes["platform_types"], [1])
             self.assertTrue(output.is_file())
+
+    def test_prepare_accepts_receipts_through_window_end(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            raw = directory / "raw.nc"
+            write_raw(raw)
+            grid = directory / "grid.npz"
+            np.savez(
+                grid,
+                lats=np.asarray([[39, 39], [40, 40]], dtype="f4"),
+                lons=np.asarray([[-101, -100], [-101, -100]], dtype="f4"),
+            )
+            normalization = directory / "normalization.nc"
+            stats = np.asarray([0, 2, -1e9, 1e9], dtype="f4")
+            xr.Dataset(
+                {
+                    value: (("stat",), stats)
+                    for value in ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"]
+                }
+            ).to_netcdf(normalization)
+            observations = prepare_madis_maritime_observations(
+                MadisMaritimeAsset((raw,), ("test",), ANALYSIS),
+                ANALYSIS,
+                grid,
+                normalization,
+                directory / "obs.npz",
+                config(after_minutes=30),
+            )
+            self.assertEqual(observations.values[123].shape, (1, 2))
 
     def test_permanent_http_error_is_not_retried(self) -> None:
         attempts = 0

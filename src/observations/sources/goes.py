@@ -30,6 +30,7 @@ from ..grids import (
     match_longitude_convention,
 )
 from ..schema import DenseObservationSet, ObservationKind, ObservationMetadata
+from ._availability import availability_cutoff, publication_time
 from ._normalization import surface_normalization_stats
 
 
@@ -123,6 +124,8 @@ def find_nearest_scan(
     satellite: int,
     before_minutes: int,
     after_minutes: int,
+    publication_cutoff: datetime | None = None,
+    require_publication_time: bool = False,
 ) -> tuple[str, datetime]:
     """Find the closest ABI scan within an asymmetric assimilation window."""
     analysis_time = _as_utc_naive(analysis_time)
@@ -148,8 +151,24 @@ def find_nearest_scan(
                 scan_time = scan_start_from_path(path)
             except ValueError:
                 continue
-            if window_start <= scan_time <= window_end:
-                candidates.append((scan_time, path))
+            if not window_start <= scan_time <= window_end:
+                continue
+            published = None
+            if publication_cutoff is not None or require_publication_time:
+                try:
+                    info = filesystem.info(path)
+                except (FileNotFoundError, OSError):
+                    continue
+                published = publication_time(info, reference=analysis_time)
+            if require_publication_time and published is None:
+                continue
+            if (
+                publication_cutoff is not None
+                and published is not None
+                and published > publication_cutoff
+            ):
+                continue
+            candidates.append((scan_time, path))
 
     if not candidates:
         raise FileNotFoundError(
@@ -204,6 +223,14 @@ def download_nearest_scan(
         satellite=satellite,
         before_minutes=config.assimilation_window.before_minutes,
         after_minutes=config.assimilation_window.after_minutes,
+        publication_cutoff=availability_cutoff(
+            _as_utc_naive(analysis_time),
+            options,
+            default_before_minutes=None,
+        ),
+        require_publication_time=bool(
+            options.get("require_publication_time", False)
+        ),
     )
     output_directory = Path(output_directory)
     output_directory.mkdir(parents=True, exist_ok=True)

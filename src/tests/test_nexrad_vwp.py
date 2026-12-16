@@ -298,6 +298,24 @@ class NexradVwpTest(unittest.TestCase):
                 asset.paths,
             )
 
+    def test_download_accepts_publication_before_delayed_cutoff(self) -> None:
+        key = "JAX_NVW_2024_05_06_23_35_00"
+        body = b"native"
+        store = FakeStore(
+            [_entry(key, "2024-05-06T23:40:00Z", body)],
+            {f"{BUCKET}/{key}": body},
+        )
+        with tempfile.TemporaryDirectory() as directory_name:
+            asset = download_nexrad_vwp(
+                ANALYSIS_TIME,
+                directory_name,
+                _config(availability_cutoff_minutes_after_analysis=20),
+                store,
+            )
+            self.assertEqual(asset.radar_ids, ("KJAX",))
+            self.assertEqual(asset.observation_times[0].minute, 35)
+            self.assertEqual(asset.publication_times[0].minute, 40)
+
     def test_partial_radar_policy_is_explicit(self) -> None:
         key = "JAX_NVW_2024_05_06_23_25_00"
         body = b"native"

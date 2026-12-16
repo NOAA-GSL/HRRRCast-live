@@ -20,6 +20,40 @@ from observations.sources import (
 
 
 class ObservationPipelineCliTest(unittest.TestCase):
+    def test_download_log_lists_every_multifile_asset_path(self) -> None:
+        default_config = ObservationPipelineConfig.load_json(
+            DEFAULT_OBSERVATION_CONFIG
+        )
+        mesonet_config = ObservationPipelineConfig(
+            tuple(
+                replace(source, enabled=source.source_id == "madis_mesonet")
+                for source in default_config.sources
+            )
+        )
+        paths = (Path("madis_1400.nc"), Path("madis_1500.nc"))
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch(
+                    "get_obs.ObservationPipelineConfig.load_json",
+                    return_value=mesonet_config,
+                ),
+                patch(
+                    "get_obs._download_source",
+                    return_value=SimpleNamespace(paths=paths, path=paths[0]),
+                ),
+                self.assertLogs("get_obs", level="INFO") as captured,
+            ):
+                download_observations(
+                    "2024-05-06T16",
+                    base_dir=directory,
+                    config_path=DEFAULT_OBSERVATION_CONFIG,
+                )
+
+        messages = "\n".join(captured.output)
+        self.assertIn("2 raw file(s)", messages)
+        self.assertIn("madis_1400.nc", messages)
+        self.assertIn("madis_1500.nc", messages)
+
     def test_downloads_all_enabled_sources_by_default(self) -> None:
         def fake_download(analysis_time, output_directory, source_config):
             return SimpleNamespace(

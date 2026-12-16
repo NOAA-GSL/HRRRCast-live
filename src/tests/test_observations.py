@@ -51,6 +51,7 @@ from observations.sources import (
     select_metar_reports,
     wind_components,
 )
+from observations.sources._availability import availability_cutoff
 
 
 MODEL_PRESSURE_LEVELS = [
@@ -172,6 +173,9 @@ class ObservationConfigTest(unittest.TestCase):
         self.assertEqual(mrms.representation.value, "dense")
         self.assertEqual(mrms.assimilation_window.after_minutes, 15)
         self.assertEqual(
+            mrms.options["availability_cutoff_minutes_after_analysis"], 30
+        )
+        self.assertEqual(
             mrms.options["product"], "MergedReflectivityQCComposite_00.50"
         )
         self.assertTrue(mrms_qpe.enabled)
@@ -179,6 +183,35 @@ class ObservationConfigTest(unittest.TestCase):
         self.assertEqual(mrms_qpe.representation.value, "dense")
         self.assertEqual(
             mrms_qpe.options["product"], "RadarOnly_QPE_01H_00.00"
+        )
+        self.assertEqual(
+            nexrad_vwp.options["availability_cutoff_minutes_after_analysis"],
+            30,
+        )
+        self.assertEqual(goes_winds.assimilation_window.before_minutes, 60)
+        self.assertEqual(
+            {
+                source.source_id: (
+                    source.assimilation_window.before_minutes,
+                    source.assimilation_window.after_minutes,
+                )
+                for source in config.sources
+            },
+            {
+                "goes_abi": (15, 15),
+                "mrms": (15, 15),
+                "mrms_qpe": (15, 15),
+                "metar": (75, 30),
+                "madis_radiosonde": (120, 30),
+                "madis_mesonet": (75, 30),
+                "madis_acars": (90, 30),
+                "madis_maritime": (75, 30),
+                "madis_profiler": (60, 30),
+                "ndbc": (75, 30),
+                "nexrad_vwp": (15, 15),
+                "ascat": (180, 30),
+                "goes_winds": (60, 30),
+            },
         )
         self.assertEqual(
             {source.source_id for source in config.enabled_sources},
@@ -225,6 +258,31 @@ class ObservationConfigTest(unittest.TestCase):
             restored = ObservationPipelineConfig.load_json(path)
         self.assertEqual(restored, config)
 
+    def test_availability_cutoff_supports_delayed_and_legacy_modes(self) -> None:
+        analysis = datetime(2024, 5, 6, 23, tzinfo=timezone.utc)
+        self.assertEqual(
+            availability_cutoff(
+                analysis,
+                {"availability_cutoff_minutes_after_analysis": 30},
+            ),
+            datetime(2024, 5, 6, 23, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            availability_cutoff(
+                analysis,
+                {"availability_cutoff_minutes_before_analysis": 10},
+            ),
+            datetime(2024, 5, 6, 22, 50, tzinfo=timezone.utc),
+        )
+        with self.assertRaisesRegex(ValueError, "only one"):
+            availability_cutoff(
+                analysis,
+                {
+                    "availability_cutoff_minutes_after_analysis": 30,
+                    "availability_cutoff_minutes_before_analysis": 0,
+                },
+            )
+
 
 class GoesSourceTest(unittest.TestCase):
     def test_scan_start_and_operational_satellite(self) -> None:
@@ -268,6 +326,48 @@ class GoesSourceTest(unittest.TestCase):
             after_minutes=5,
         )
         self.assertIn("s20240010057000", path)
+        self.assertEqual(scan_time, datetime(2024, 1, 1, 0, 57))
+
+    def test_nearest_scan_rejects_products_published_after_cutoff(self) -> None:
+        early = (
+            "noaa-goes16/ABI-L2-MCMIPC/2024/001/00/"
+            "OR_ABI-L2-MCMIPC-M6_G16_s20240010057000_e.nc"
+        )
+        late = (
+            "noaa-goes16/ABI-L2-MCMIPC/2024/001/01/"
+            "OR_ABI-L2-MCMIPC-M6_G16_s20240010103000_e.nc"
+        )
+
+        class FakeFileSystem:
+            @staticmethod
+            def ls(prefix: str):
+                if prefix.endswith("/00/"):
+                    return [early]
+                if prefix.endswith("/01/"):
+                    return [late]
+                raise FileNotFoundError(prefix)
+
+            @staticmethod
+            def info(path: str):
+                return {
+                    "LastModified": (
+                        datetime(2024, 1, 1, 1, 20)
+                        if path == late
+                        else datetime(2024, 1, 1, 0, 59)
+                    )
+                }
+
+        path, scan_time = find_nearest_scan(
+            FakeFileSystem(),
+            datetime(2024, 1, 1, 1, 0),
+            product="ABI-L2-MCMIPC",
+            satellite=16,
+            before_minutes=10,
+            after_minutes=5,
+            publication_cutoff=datetime(2024, 1, 1, 1, 10),
+            require_publication_time=True,
+        )
+        self.assertEqual(path, early)
         self.assertEqual(scan_time, datetime(2024, 1, 1, 0, 57))
 
     def test_geostationary_lat_lon_at_nadir(self) -> None:

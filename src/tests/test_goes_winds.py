@@ -34,8 +34,9 @@ NAME_C14 = (
 
 
 class FakeStore:
-    def __init__(self, objects):
+    def __init__(self, objects, publications=None):
         self.objects = dict(objects)
+        self.publications = dict(publications or {})
 
     def ls(self, prefix):
         return [key for key in self.objects if key.startswith(prefix)]
@@ -44,7 +45,10 @@ class FakeStore:
         return BytesIO(self.objects[path])
 
     def info(self, path):
-        return {"size": len(self.objects[path])}
+        info = {"size": len(self.objects[path])}
+        if path in self.publications:
+            info["LastModified"] = self.publications[path]
+        return info
 
 
 def config(*, bands=(2, 14), before=90):
@@ -89,6 +93,37 @@ class GoesWindsTest(unittest.TestCase):
             after_minutes=0,
         )
         self.assertEqual(tuple(Path(key).name for key in keys), (NAME_C02, NAME_C14))
+        self.assertEqual(scan_time, datetime(2024, 5, 6, 23, 0, 20))
+
+    def test_find_nearest_rejects_scan_published_after_cutoff(self):
+        prefix = "noaa-goes16/ABI-L2-DMWF/2024/127/23/"
+        later_c02 = NAME_C02.replace("s20241272300205", "s20241272310205")
+        later_c14 = NAME_C14.replace("s20241272300205", "s20241272310205")
+        keys = [
+            prefix + NAME_C02,
+            prefix + NAME_C14,
+            prefix + later_c02,
+            prefix + later_c14,
+        ]
+        publications = {
+            keys[0]: datetime(2024, 5, 6, 23, 5),
+            keys[1]: datetime(2024, 5, 6, 23, 5),
+            keys[2]: datetime(2024, 5, 6, 23, 45),
+            keys[3]: datetime(2024, 5, 6, 23, 45),
+        }
+        store = FakeStore({key: b"data" for key in keys}, publications)
+        selected, scan_time = find_nearest_wind_files(
+            store,
+            datetime(2024, 5, 6, 23, 10),
+            product="ABI-L2-DMWF",
+            satellite=16,
+            bands=(2, 14),
+            before_minutes=60,
+            after_minutes=30,
+            publication_cutoff=datetime(2024, 5, 6, 23, 40),
+            require_publication_time=True,
+        )
+        self.assertEqual(tuple(Path(key).name for key in selected), (NAME_C02, NAME_C14))
         self.assertEqual(scan_time, datetime(2024, 5, 6, 23, 0, 20))
 
     def test_download_writes_each_band_atomically(self):

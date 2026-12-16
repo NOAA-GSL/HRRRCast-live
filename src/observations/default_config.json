@@ -18,6 +18,8 @@
         "product": "ABI-L2-MCMIPC",
         "sector": "east",
         "selection": "nearest",
+        "availability_cutoff_minutes_after_analysis": 30,
+        "require_publication_time": true,
         "download_attempts": 3,
         "download_retry_seconds": 5,
         "regrid_method": "bilinear",
@@ -41,8 +43,9 @@
         "quality_required": false,
         "quality_time_tolerance_seconds": 120,
         "normalization_variable": "REFC",
-        "selection": "nearest_before_analysis",
-        "availability_cutoff_minutes_before_analysis": 0,
+        "selection": "nearest",
+        "availability_cutoff_minutes_after_analysis": 30,
+        "require_publication_time": true,
         "download_attempts": 3,
         "download_retry_seconds": 5,
         "regrid_method": "nearest_s2d",
@@ -75,8 +78,9 @@
         "quality_time_tolerance_seconds": 120,
         "normalization_variable": "APCP",
         "accumulation_hours": 1,
-        "selection": "nearest_before_analysis",
-        "availability_cutoff_minutes_before_analysis": 0,
+        "selection": "nearest",
+        "availability_cutoff_minutes_after_analysis": 30,
+        "require_publication_time": true,
         "download_attempts": 3,
         "download_retry_seconds": 5,
         "regrid_method": "bilinear",
@@ -97,7 +101,7 @@
       "default_variance": 0.1,
       "assimilation_window": {
         "before_minutes": 75,
-        "after_minutes": 0
+        "after_minutes": 30
       },
       "options": {
         "endpoint": "https://aviationweather.gov/api/data/metar",
@@ -348,8 +352,8 @@
       "required": false,
       "default_variance": 0.2,
       "assimilation_window": {
-        "before_minutes": 30,
-        "after_minutes": 30
+        "before_minutes": 15,
+        "after_minutes": 15
       },
       "options": {
         "radar_ids": ["KABR", "KAMA", "KATL", "KBOU", "KBUF", "KBYX", "KDGX", "KDVN", "KEWX", "KGRR", "KJAX", "KLWX", "KMPX", "KOKX", "KRTX", "KSLC", "KTLX"],
@@ -384,7 +388,7 @@
           "UGRD": 3.0,
           "VGRD": 3.0
         },
-        "availability_cutoff_minutes_before_analysis": 0,
+        "availability_cutoff_minutes_after_analysis": 30,
         "require_publication_time": true,
         "allow_partial_radars": true,
         "object_store_backend": "https",
@@ -434,7 +438,7 @@
       "required": false,
       "default_variance": 0.3,
       "assimilation_window": {
-        "before_minutes": 90,
+        "before_minutes": 60,
         "after_minutes": 30
       },
       "options": {
@@ -442,6 +446,8 @@
         "sector": "east",
         "bands": [2, 7, 8, 9, 10, 14],
         "allow_partial_bands": false,
+        "availability_cutoff_minutes_after_analysis": 30,
+        "require_publication_time": true,
         "variables": ["UGRD", "VGRD"],
         "minimum_pressure_hpa": 100,
         "maximum_pressure_hpa": 1100,
