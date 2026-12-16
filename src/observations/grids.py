@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,32 @@ _EARTH_RADIUS_KM = 6371.0088
 _HRRR_STANDARD_PARALLEL_DEGREES = 38.5
 _HRRR_CENTRAL_LONGITUDE_DEGREES = -97.5
 _HRRR_LATITUDE_OF_ORIGIN_DEGREES = 38.5
+
+
+def find_hrrr_grid_file(
+    base_directory: str | Path,
+    analysis_time: datetime,
+) -> Path:
+    """Find an IC GRIB file that carries the canonical HRRR grid definition."""
+    cycle_directory = (
+        Path(base_directory)
+        / analysis_time.strftime("%Y%m%d")
+        / analysis_time.strftime("%H")
+    )
+    file_date = analysis_time.strftime("%Y%m%d_%H")
+    candidates = [
+        *sorted(cycle_directory.glob(f"hrrrcast_{file_date}_f??.grib2")),
+        cycle_directory / f"hrrr_{file_date}_surface.grib2",
+        cycle_directory / f"hrrr_{file_date}_pressure.grib2",
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    raise FileNotFoundError(
+        "No HRRRCast or HRRR IC GRIB file is available to provide the target "
+        f"grid in {cycle_directory}. Run get_ics.py before grid-dependent "
+        "preparation."
+    )
 
 
 def load_hrrr_grid(path: str | Path) -> tuple[np.ndarray, np.ndarray]:

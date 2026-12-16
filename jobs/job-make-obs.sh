@@ -14,14 +14,9 @@ INIT_TIME="@[INIT_TIME]"
 PACKAGEROOT="@[PACKAGEROOT]"
 DATAROOT="@[DATAROOT]"
 
-# extract date and hour
-DATE=${INIT_TIME%%T*}
-DATE=${DATE//-/}
-HOUR=${INIT_TIME#*T}
-
 # conda
 source ${PACKAGEROOT}/etc/env.sh
 
 # job
 echo "In make_obs, init_time=${INIT_TIME}"
-python3 ${PACKAGEROOT}/src/make_obs.py ${PACKAGEROOT}/net-diffusion/normalize-stats.nc ${INIT_TIME} --hrrr_grid_file ${DATAROOT}/${DATE}/${HOUR}/hrrr_${DATE}_${HOUR}_surface.grib2 --base_dir ${DATAROOT} --output_dir ${DATAROOT}
+python3 ${PACKAGEROOT}/src/make_obs.py ${PACKAGEROOT}/net-diffusion/normalize-stats.nc ${INIT_TIME} --base_dir ${DATAROOT} --output_dir ${DATAROOT}

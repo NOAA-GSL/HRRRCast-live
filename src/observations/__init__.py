@@ -16,6 +16,7 @@ from .config import (
     ObservationSourceConfig,
 )
 from .grids import (
+    find_hrrr_grid_file,
     lat_lon_to_hrrr_fractional_coordinates,
     load_hrrr_grid,
     make_xesmf_regridder,
@@ -43,6 +44,7 @@ __all__ = [
     "PRESSURE_LEVELS_HPA",
     "PRESSURE_VARIABLES",
     "SURFACE_VARIABLES",
+    "find_hrrr_grid_file",
     "lat_lon_to_hrrr_fractional_coordinates",
     "load_hrrr_grid",
     "make_xesmf_regridder",

@@ -147,11 +147,12 @@ class ObservationPipelineCliTest(unittest.TestCase):
 
     def test_prepares_all_enabled_sources_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with patch("make_obs._prepare_source") as mocked:
+            with patch(
+                "make_obs.find_hrrr_grid_file", return_value=Path("grid.grib2")
+            ), patch("make_obs._prepare_source") as mocked:
                 output_paths = prepare_observations(
                     "normalization.nc",
                     "2024-05-06T23",
-                    hrrr_grid_file="hrrr.grib2",
                     base_dir=directory,
                     output_dir=directory,
                     config_path=DEFAULT_OBSERVATION_CONFIG,
@@ -192,6 +193,12 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 "ascat",
                 "goes_winds",
             ],
+        )
+        self.assertTrue(
+            all(
+                call.kwargs["hrrr_grid_path"] == Path("grid.grib2")
+                for call in mocked.call_args_list
+            )
         )
         self.assertEqual(
             [path.name for path in output_paths.values()],
@@ -251,13 +258,16 @@ class ObservationPipelineCliTest(unittest.TestCase):
                     "make_obs.ObservationPipelineConfig.load_json",
                     return_value=acars_config,
                 ),
+                patch(
+                    "make_obs.find_hrrr_grid_file",
+                    return_value=Path("grid.grib2"),
+                ),
                 patch("make_obs._prepare_source", side_effect=fake_prepare),
                 self.assertLogs("make_obs", level="WARNING") as captured,
             ):
                 output_paths = prepare_observations(
                     "normalization.nc",
                     "2024-05-06T23",
-                    hrrr_grid_file="hrrr.grib2",
                     base_dir=directory,
                     output_dir=directory,
                     config_path=DEFAULT_OBSERVATION_CONFIG,
@@ -294,13 +304,16 @@ class ObservationPipelineCliTest(unittest.TestCase):
                     "make_obs.ObservationPipelineConfig.load_json",
                     return_value=ascat_config,
                 ),
+                patch(
+                    "make_obs.find_hrrr_grid_file",
+                    return_value=Path("grid.grib2"),
+                ),
                 patch("make_obs._prepare_source", side_effect=fake_prepare),
                 self.assertLogs("make_obs", level="WARNING") as captured,
             ):
                 output_paths = prepare_observations(
                     "normalization.nc",
                     "2024-05-06T23",
-                    hrrr_grid_file="hrrr.grib2",
                     base_dir=directory,
                     output_dir=directory,
                     config_path=DEFAULT_OBSERVATION_CONFIG,
@@ -316,11 +329,12 @@ class ObservationPipelineCliTest(unittest.TestCase):
 
     def test_explicit_source_limits_processing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with patch("make_obs._prepare_source") as mocked:
+            with patch(
+                "make_obs.find_hrrr_grid_file", return_value=Path("grid.grib2")
+            ), patch("make_obs._prepare_source") as mocked:
                 output_paths = prepare_observations(
                     "normalization.nc",
                     "2024-05-06T23",
-                    hrrr_grid_file="hrrr.grib2",
                     source_ids=["mrms"],
                     base_dir=directory,
                     output_dir=directory,
@@ -362,7 +376,7 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 analysis_time=SimpleNamespace(),
                 input_directory=Path("raw"),
                 output_path=Path("mrms_qpe_obs.npz"),
-                hrrr_grid_file=Path("grid.npz"),
+                hrrr_grid_path=Path("grid.npz"),
                 normalization_file=Path("normalization.nc"),
                 raw_file=Path("explicit.grib2.gz"),
                 weights_file=None,
@@ -382,7 +396,7 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 analysis_time=SimpleNamespace(),
                 input_directory=Path("raw"),
                 output_path=Path("metar_obs.npz"),
-                hrrr_grid_file=Path("grid.npz"),
+                hrrr_grid_path=Path("grid.npz"),
                 normalization_file=Path("normalization.nc"),
                 raw_file=Path("explicit.json"),
                 weights_file=None,
@@ -412,7 +426,7 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 analysis_time=SimpleNamespace(),
                 input_directory=Path("raw"),
                 output_path=Path("madis_acars_obs.npz"),
-                hrrr_grid_file=Path("grid.npz"),
+                hrrr_grid_path=Path("grid.npz"),
                 normalization_file=Path("normalization.nc"),
                 raw_file=Path("explicit.nc"),
                 weights_file=None,
@@ -442,7 +456,7 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 analysis_time=SimpleNamespace(),
                 input_directory=Path("raw"),
                 output_path=Path("goes_winds_obs.npz"),
-                hrrr_grid_file=Path("grid.npz"),
+                hrrr_grid_path=Path("grid.npz"),
                 normalization_file=Path("normalization.nc"),
                 raw_file=Path("explicit.nc"),
                 weights_file=None,
@@ -463,7 +477,7 @@ class ObservationPipelineCliTest(unittest.TestCase):
             _prepare_source(
                 source_config=config, analysis_time=SimpleNamespace(),
                 input_directory=Path("raw"), output_path=Path("profiler_obs.npz"),
-                hrrr_grid_file=Path("grid.npz"), normalization_file=Path("normalization.nc"),
+                hrrr_grid_path=Path("grid.npz"), normalization_file=Path("normalization.nc"),
                 raw_file=Path("explicit.nc"), weights_file=None,
             )
         self.assertIs(prepared.call_args.kwargs["asset"], expected)
@@ -482,7 +496,7 @@ class ObservationPipelineCliTest(unittest.TestCase):
             _prepare_source(
                 source_config=config, analysis_time=SimpleNamespace(),
                 input_directory=Path("raw"), output_path=Path("ascat_obs.npz"),
-                hrrr_grid_file=Path("grid.npz"), normalization_file=Path("normalization.nc"),
+                hrrr_grid_path=Path("grid.npz"), normalization_file=Path("normalization.nc"),
                 raw_file=Path("explicit.nc"), weights_file=None,
             )
         self.assertIs(prepared.call_args.kwargs["asset"], expected)
@@ -501,7 +515,7 @@ class ObservationPipelineCliTest(unittest.TestCase):
             _prepare_source(
                 source_config=config, analysis_time=SimpleNamespace(),
                 input_directory=Path("raw"), output_path=Path("madis_maritime_obs.npz"),
-                hrrr_grid_file=Path("grid.npz"), normalization_file=Path("normalization.nc"),
+                hrrr_grid_path=Path("grid.npz"), normalization_file=Path("normalization.nc"),
                 raw_file=Path("explicit.nc"), weights_file=None,
             )
         self.assertIs(prepared.call_args.kwargs["asset"], expected)

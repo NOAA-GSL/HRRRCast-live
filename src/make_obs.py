@@ -12,6 +12,7 @@ from observations import (
     DEFAULT_OBSERVATION_CONFIG,
     ObservationPipelineConfig,
     ObservationSourceConfig,
+    find_hrrr_grid_file,
 )
 from observations.sources import (
     AscatAvailabilityError,
@@ -88,7 +89,7 @@ def _prepare_source(
     analysis_time,
     input_directory: Path,
     output_path: Path,
-    hrrr_grid_file: str | Path,
+    hrrr_grid_path: str | Path,
     normalization_file: str | Path,
     raw_file: str | Path | None,
     weights_file: str | Path | None,
@@ -108,7 +109,7 @@ def _prepare_source(
         prepare_goes_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -125,7 +126,7 @@ def _prepare_source(
         prepare_goes_winds_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -153,7 +154,7 @@ def _prepare_source(
         prepare_mrms_observations(
             asset=mrms_asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -170,7 +171,7 @@ def _prepare_source(
         prepare_mrms_qpe_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -187,7 +188,7 @@ def _prepare_source(
         prepare_metar_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -205,7 +206,7 @@ def _prepare_source(
         prepare_madis_radiosonde_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -221,7 +222,7 @@ def _prepare_source(
         prepare_madis_mesonet_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -237,7 +238,7 @@ def _prepare_source(
         prepare_madis_acars_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -253,7 +254,7 @@ def _prepare_source(
         prepare_madis_profiler_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -269,7 +270,7 @@ def _prepare_source(
         prepare_madis_maritime_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -285,7 +286,7 @@ def _prepare_source(
         prepare_ascat_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -301,7 +302,7 @@ def _prepare_source(
         prepare_ndbc_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -317,7 +318,7 @@ def _prepare_source(
         prepare_nexrad_vwp_observations(
             asset=asset,
             analysis_time=analysis_time,
-            hrrr_grid_path=hrrr_grid_file,
+            hrrr_grid_path=hrrr_grid_path,
             normalization_path=normalization_file,
             output_path=output_path,
             config=source_config,
@@ -334,7 +335,6 @@ def prepare_observations(
     normalization_file: str | Path,
     inittime: str,
     *,
-    hrrr_grid_file: str | Path,
     source_ids: Sequence[str] | None = None,
     base_dir: str | Path = ".",
     output_dir: str | Path = ".",
@@ -349,6 +349,8 @@ def prepare_observations(
     if not selected_sources:
         LOGGER.warning("No observation sources are enabled or selected.")
         return {}
+    hrrr_grid_path = find_hrrr_grid_file(base_dir, analysis_time)
+    LOGGER.info("Using IC grid definition from %s", hrrr_grid_path)
     if len(selected_sources) != 1 and (
         raw_file is not None or weights_file is not None
     ):
@@ -379,7 +381,7 @@ def prepare_observations(
                 analysis_time=analysis_time,
                 input_directory=input_directory,
                 output_path=output_path,
-                hrrr_grid_file=hrrr_grid_file,
+                hrrr_grid_path=hrrr_grid_path,
                 normalization_file=normalization_file,
                 raw_file=raw_file,
                 weights_file=source_weights_file,
@@ -421,11 +423,6 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "inittime",
         help="Analysis time in YYYY-MM-DDTHH format.",
-    )
-    parser.add_argument(
-        "--hrrr_grid_file",
-        required=True,
-        help="HRRR GRIB2 or NPZ file providing the target latitude/longitude grid.",
     )
     parser.add_argument(
         "--source",
@@ -475,7 +472,6 @@ def main() -> None:
     prepare_observations(
         args.norm_file,
         args.inittime,
-        hrrr_grid_file=args.hrrr_grid_file,
         source_ids=args.sources,
         base_dir=args.base_dir,
         output_dir=args.output_dir,

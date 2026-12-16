@@ -7,14 +7,14 @@ and saves the preprocessed data for use by the forecasting model. This stage
 is CPU-intensive and handles all the GRIB file parsing, interpolation, and normalization.
 
 Usage:
-    python preprocess_grib_gfs.py <norm_file> <inititme> <lead_hours> [--base_dir DIR] [--output_dir DIR] [--hrrr_grid_file FILE]
+    python make_bcs.py <norm_file> <inittime> <lead_hours> [--base_dir DIR] [--output_dir DIR]
 """
 
 import argparse
 import os
 import sys
 from datetime import datetime, timedelta
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
@@ -22,6 +22,7 @@ import pygrib as pg
 import xarray as xr
 import xesmf as xe
 
+from observations import find_hrrr_grid_file
 import utils
 from utils import setup_logging
 
@@ -36,7 +37,7 @@ logger = None
 class WeatherPreprocessConfig:
     """Configuration class for weather preprocessing parameters."""
     
-    def __init__(self, hrrr_grid_file: Optional[str] = None):
+    def __init__(self, target_grid_file: str):
         # 3D and 2D variables for GFS
         self.pl_vars = ["GFS-HGT", "GFS-SPFH", "GFS-TMP", "GFS-UGRD", "GFS-VGRD", "GFS-VVEL"]
         self.sfc_vars = ["GFS-PRES", "GFS-PRMSL", "GFS-REFC", "GFS-T2M", "GFS-UGRD10M", "GFS-VGRD10M", "GFS-UGRD80M", "GFS-VGRD80M", "GFS-D2M", "GFS-TCDC", "GFS-LCDC", "GFS-MCDC", "GFS-HCDC", "GFS-VIS", "GFS-APCP", "GFS-HGTCC", "GFS-CAPE", "GFS-CIN"]
@@ -56,8 +57,8 @@ class WeatherPreprocessConfig:
         self.grid_height = 1059
         self.grid_width = 1799
         
-        # HRRR grid file for reference coordinates
-        self.hrrr_grid_file = hrrr_grid_file
+        # HRRRCast and HRRR ICs use the same canonical HRRR grid.
+        self.target_grid_file = target_grid_file
         
         # HRRR grid coordinates (will be loaded from file or defined)
         self.hrrr_lats = None
@@ -84,19 +85,14 @@ class GridInterpolator:
         self.hrrr_coords_loaded = False
         self.hrrr_ds = None
 
-    def load_hrrr_grid_coordinates(self, hrrr_file: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
-        if hrrr_file and os.path.exists(hrrr_file):
-            logger.info(f"Loading HRRR grid coordinates from {hrrr_file}")
-            grbs = pg.open(hrrr_file)
+    def load_hrrr_grid_coordinates(self) -> Tuple[np.ndarray, np.ndarray]:
+        grid_file = self.config.target_grid_file
+        logger.info(f"Loading HRRR grid coordinates from {grid_file}")
+        grbs = pg.open(grid_file)
+        try:
             lats, lons = grbs[1].latlons()
+        finally:
             grbs.close()
-        else:
-            logger.info("Creating HRRR-like CONUS grid coordinates")
-            lat_min, lat_max = 21.0, 53.0
-            lon_min, lon_max = -134.0, -60.0
-            lats = np.linspace(lat_min, lat_max, self.config.hrrr_grid_height)
-            lons = np.linspace(lon_min, lon_max, self.config.hrrr_grid_width)
-            lons, lats = np.meshgrid(lons, lats)
 
         # Downsample before interpolation (noop when downsample_factor=1)
         lats_ds = lats[::self.config.downsample_factor, ::self.config.downsample_factor]
@@ -124,7 +120,7 @@ class GridInterpolator:
     def interpolate_to_hrrr_grid(self, gfs_data: np.ndarray, gfs_lats: np.ndarray,
                                  gfs_lons: np.ndarray) -> np.ndarray:
         if not self.hrrr_coords_loaded:
-            self.load_hrrr_grid_coordinates(self.config.hrrr_grid_file)
+            self.load_hrrr_grid_coordinates()
 
         da = xr.DataArray(gfs_data, dims=("y", "x"), coords={"lat": ("y", gfs_lats[:, 0]), "lon": ("x", gfs_lons[0, :])})
         regridder = self.get_regridder(gfs_lats, gfs_lons)
@@ -134,10 +130,10 @@ class GridInterpolator:
 
 def process_single_lead_hour(args):
     """Process a single lead hour for both pressure and surface variables."""
-    lead_time, init_datetime, base_dir, norm_file, hrrr_grid_file = args
+    lead_time, init_datetime, base_dir, norm_file, target_grid_file = args
     
     # Create a new preprocessor instance for this process
-    config = WeatherPreprocessConfig(hrrr_grid_file)
+    config = WeatherPreprocessConfig(target_grid_file)
     preprocessor = GRIBPreprocessor(config)
     
     # Get filename for this lead time
@@ -386,11 +382,19 @@ class GRIBPreprocessor:
             
             # Prepare arguments for parallel processing
             if skip_zero:
-                args_list = [(lead_time, init_datetime, base_dir, norm_file, self.config.hrrr_grid_file) 
-                            for lead_time in range(1, max_lead_hours + 1)]
+                lead_times = range(1, max_lead_hours + 1)
             else:
-                args_list = [(lead_time, init_datetime, base_dir, norm_file, self.config.hrrr_grid_file) 
-                            for lead_time in range(max_lead_hours + 1)]
+                lead_times = range(max_lead_hours + 1)
+            args_list = [
+                (
+                    lead_time,
+                    init_datetime,
+                    base_dir,
+                    norm_file,
+                    self.config.target_grid_file,
+                )
+                for lead_time in lead_times
+            ]
             
             all_normalized_vals = [None] * len(args_list)
             
@@ -425,8 +429,8 @@ class GRIBPreprocessor:
             
             # Get HRRR coordinates for output
             if not self.interpolator.hrrr_coords_loaded:
-                self.config.hrrr_lats, self.config.hrrr_lons = self.interpolator.load_hrrr_grid_coordinates(
-                    self.config.hrrr_grid_file
+                self.config.hrrr_lats, self.config.hrrr_lons = (
+                    self.interpolator.load_hrrr_grid_coordinates()
                 )
                 self.interpolator.hrrr_coords_loaded = True
             
@@ -438,11 +442,19 @@ class GRIBPreprocessor:
             
             # Prepare arguments for parallel processing
             if skip_zero:
-                args_list = [(lead_time, init_datetime, base_dir, norm_file, self.config.hrrr_grid_file) 
-                            for lead_time in range(1, max_lead_hours + 1)]
+                lead_times = range(1, max_lead_hours + 1)
             else:
-                args_list = [(lead_time, init_datetime, base_dir, norm_file, self.config.hrrr_grid_file) 
-                            for lead_time in range(max_lead_hours + 1)]
+                lead_times = range(max_lead_hours + 1)
+            args_list = [
+                (
+                    lead_time,
+                    init_datetime,
+                    base_dir,
+                    norm_file,
+                    self.config.target_grid_file,
+                )
+                for lead_time in lead_times
+            ]
             
             all_normalized = [None] * len(args_list)
             
@@ -514,8 +526,7 @@ class GRIBPreprocessor:
 
 def preprocess_grib_data(norm_file: str, datetime_str: str,
                         lead_hours: str,
-                        base_dir: str = "./", output_dir: str = "./", 
-                        hrrr_grid_file: Optional[str] = None):
+                        base_dir: str = "./", output_dir: str = "./"):
     """Main preprocessing function for GFS data with HRRR grid interpolation - processes all lead times from separate files (skipping 0th hour)."""
     try:
         # Validate inputs
@@ -532,6 +543,8 @@ def preprocess_grib_data(norm_file: str, datetime_str: str,
         init_datetime, init_year, init_month, init_day, init_hh = utils.validate_datetime(datetime_str)
         date_str = f"{init_year}{init_month}{init_day}/{init_hh}"
         filedate_str = f"{init_year}{init_month}{init_day}_{init_hh}"
+        target_grid_file = find_hrrr_grid_file(base_dir, init_datetime)
+        logger.info(f"Using IC grid definition from {target_grid_file}")
         
         # Create output directory if it doesn't exist
         utils.make_directory(f"{output_dir}/{date_str}")
@@ -543,7 +556,9 @@ def preprocess_grib_data(norm_file: str, datetime_str: str,
         
         # Check if all required GRIB files exist
         missing_files = []
-        preprocessor = GRIBPreprocessor(WeatherPreprocessConfig(hrrr_grid_file))
+        preprocessor = GRIBPreprocessor(
+            WeatherPreprocessConfig(str(target_grid_file))
+        )
         
         for lead_time in range(1, max_lead_time + 1):
             gfs_file = preprocessor.get_valid_time_filename(init_datetime, lead_time, base_dir)
@@ -574,7 +589,7 @@ def preprocess_grib_data(norm_file: str, datetime_str: str,
                 "lon": ("x", gfs_lons[0, :])
             })
             # Load HRRR grid
-            lats_ds, lons_ds = preprocessor.interpolator.load_hrrr_grid_coordinates(preprocessor.config.hrrr_grid_file)
+            lats_ds, lons_ds = preprocessor.interpolator.load_hrrr_grid_coordinates()
             tgt_ds = xr.Dataset({
                 "lat": (("y", "x"), lats_ds),
                 "lon": (("y", "x"), lons_ds)
@@ -587,7 +602,7 @@ def preprocess_grib_data(norm_file: str, datetime_str: str,
         # --- End weights file creation ---
         
         # Initialize preprocessor with HRRR grid configuration
-        config = WeatherPreprocessConfig(hrrr_grid_file)
+        config = WeatherPreprocessConfig(str(target_grid_file))
         preprocessor = GRIBPreprocessor(config)
         
         # Process GRIB data for all lead times (skipping 0th hour)
@@ -620,7 +635,7 @@ def preprocess_grib_data(norm_file: str, datetime_str: str,
             'hrrr_grid_width': config.hrrr_grid_width,
             'downsample_factor': config.downsample_factor,
             'norm_file': norm_file,
-            'hrrr_grid_file': hrrr_grid_file,
+            'target_grid_file': str(target_grid_file),
             'model': 'GFS',
             'target_grid': 'HRRR',
             'interpolation_method': 'linear',
@@ -654,7 +669,6 @@ def parse_arguments():
     parser.add_argument("lead_hours", help="Maximum lead time in hours (will process 0 to lead_hours)")
     parser.add_argument("--base_dir", default="./", help="Base directory for input GRIB files")
     parser.add_argument("--output_dir", default="./", help="Output directory for preprocessed data")
-    parser.add_argument("--hrrr_grid_file", help="Optional HRRR GRIB file to extract grid coordinates from")
     parser.add_argument("--log_level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"],
                        help="Logging level")
     
@@ -674,7 +688,6 @@ def main():
             lead_hours=args.lead_hours,
             base_dir=args.base_dir,
             output_dir=args.output_dir,
-            hrrr_grid_file=args.hrrr_grid_file
         )
         logger.info(f"Preprocessing complete. Output saved to: {output_file}")
     except Exception as e:

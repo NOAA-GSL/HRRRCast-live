@@ -29,7 +29,7 @@ src/observations/default_config.json
           (GOES and MRMS)     (METAR, MADIS, NDBC, etc.)
                    \   /
                     v v
-              src/make_obs.py <--- normalization statistics + HRRR grid
+              src/make_obs.py <--- normalization statistics + discovered IC grid
                     |
                     v
                    <source_id>_obs.npz (canonical dense or point archive)
@@ -473,7 +473,6 @@ python src/get_obs.py 2024-05-06T23 \
 
 ```bash
 python src/make_obs.py path/to/normalize-stats.nc 2024-05-06T23 \
-  --hrrr_grid_file path/to/hrrr-grid.grib2 \
   --source goes_abi \
   --base_dir ./data \
   --output_dir ./data \
@@ -486,6 +485,8 @@ Use `--raw_file` to prepare a specific GOES NetCDF file instead of searching the
 
 Omit `--source` to download or prepare all enabled sources. `--source` may be repeated to select multiple configured sources. When preparing multiple sources, omit `--raw_file` and `--weights_file`; those options require exactly one selected source.
 
+`make_obs.py` discovers the target grid from the initialization files under `<base_dir>/<YYYYMMDD>/<HH>/`. It accepts either a combined `hrrrcast_<YYYYMMDD>_<HH>_f??.grib2` background or the split HRRR surface/pressure files produced by `get_ics.py`; no separate grid-file argument is required.
+
 ### Download and prepare dense MRMS
 
 ```bash
@@ -495,7 +496,6 @@ python src/get_obs.py 2024-05-06T23 \
   --config src/observations/default_config.json
 
 python src/make_obs.py path/to/normalize-stats.nc 2024-05-06T23 \
-  --hrrr_grid_file path/to/hrrr-grid.grib2 \
   --source mrms \
   --base_dir ./data \
   --output_dir ./data \
@@ -518,7 +518,6 @@ python src/get_obs.py 2024-05-06T23 \
   --config src/observations/default_config.json
 
 python src/make_obs.py path/to/normalize-stats.nc 2024-05-06T23 \
-  --hrrr_grid_file path/to/hrrr-grid.grib2 \
   --source metar \
   --base_dir ./data \
   --output_dir ./data \
