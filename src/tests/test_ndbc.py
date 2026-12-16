@@ -219,6 +219,18 @@ class NdbcTest(unittest.TestCase):
                     ANALYSIS_TIME, directory_name, _config(), http_get=get
                 )
 
+    def test_local_discovery_reports_missing_cache_as_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_name:
+            with self.assertRaisesRegex(
+                NdbcAvailabilityError,
+                "No cached NDBC response found",
+            ):
+                find_local_ndbc_observations(
+                    directory_name,
+                    ANALYSIS_TIME,
+                    _config(),
+                )
+
     def test_download_falls_back_to_gzipped_historical_data(self) -> None:
         recent = STANDARD_DATA.replace(b"2024 05 06", b"2026 12 13")
         requested: list[str] = []

@@ -17,6 +17,7 @@ from observations import (
 from observations.sources import (
     AscatAvailabilityError,
     MadisAcarsAvailabilityError,
+    NdbcAvailabilityError,
     ascat_asset_from_path,
     GoesScanAsset,
     find_local_goes_winds,
@@ -386,7 +387,11 @@ def prepare_observations(
                 raw_file=raw_file,
                 weights_file=source_weights_file,
             )
-        except (AscatAvailabilityError, MadisAcarsAvailabilityError) as exc:
+        except (
+            AscatAvailabilityError,
+            MadisAcarsAvailabilityError,
+            NdbcAvailabilityError,
+        ) as exc:
             if source_config.required or source_ids is not None:
                 raise
             output_path.unlink(missing_ok=True)

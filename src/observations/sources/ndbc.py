@@ -673,7 +673,9 @@ def find_local_ndbc_observations(
     analysis = as_utc(analysis_time)
     path = Path(directory) / f"ndbc_{analysis:%Y%m%dT%H%M%SZ}.json"
     if not path.is_file() or path.stat().st_size == 0:
-        raise FileNotFoundError(f"No cached NDBC response found at {path}.")
+        raise NdbcAvailabilityError(
+            f"No cached NDBC response found at {path}."
+        )
     _, payload = _read_cache(path)
     return NdbcAsset(
         path,
