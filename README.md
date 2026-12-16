@@ -145,6 +145,16 @@ If you need a standalone conversion utility, use `src/nc2grib.py` (see `Netcdf2G
 
 All scripts use centralized utilities in `src/utils.py` for logging (`setup_logging`), directory creation, datetime validation, and resilient downloading.
 
+GFS boundary downloads account for publication latency by selecting the latest
+six-hour cycle at or before `inittime - cycle_delay_hours`. The default delay is
+0 hours, preserving the original cycle selection. With a 4-hour delay,
+initialization times 04Z–09Z use the 00Z GFS cycle and 10Z–15Z use the 06Z
+cycle. Set `--cycle_delay_hours` when running `src/get_bcs.py` directly. Batch
+runs default to a 4-hour publication window and calculate the delay as the
+positive remainder of `4 hours - (current UTC time - inittime)`, rounded up to
+a whole hour. Thus, an initialization at least 4 hours old uses a zero delay.
+Set `GFS_PUBLICATION_DELAY_HOURS` to change the publication window.
+
 ## Model Usage
 
 ### Loading Models

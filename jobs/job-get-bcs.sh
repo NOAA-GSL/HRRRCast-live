@@ -14,10 +14,11 @@ INIT_TIME="@[INIT_TIME]"
 LEAD_HOUR=@[LEAD_HOUR]
 PACKAGEROOT=@[PACKAGEROOT]
 DATAROOT=@[DATAROOT]
+GFS_CYCLE_DELAY_HOURS=@[GFS_CYCLE_DELAY_HOURS]
  
 # conda
 source ${PACKAGEROOT}/etc/env.sh
 
 # job
-echo "In get_bcs, init_time=${INIT_TIME}, lead_hour=${LEAD_HOUR}"
-python3 ${PACKAGEROOT}/src/get_bcs.py ${INIT_TIME} ${LEAD_HOUR} --base_dir ${DATAROOT}
+echo "In get_bcs, init_time=${INIT_TIME}, lead_hour=${LEAD_HOUR}, gfs_cycle_delay_hours=${GFS_CYCLE_DELAY_HOURS}"
+python3 ${PACKAGEROOT}/src/get_bcs.py ${INIT_TIME} ${LEAD_HOUR} --base_dir ${DATAROOT} --cycle_delay_hours ${GFS_CYCLE_DELAY_HOURS}

@@ -60,6 +60,22 @@ PMM_TIMEOUT_SECONDS="600"
 NETCDF2GRIB_SECTION3=
 WGRIB2="wgrib2"
 
+# GFS delay is 4 hrs
+GFS_PUBLICATION_DELAY_HOURS=4
+
+# compute by how many hours to lag GFS forecast data
+GFS_REMAINING_DELAY_SECONDS=$((
+    INIT_EPOCH + GFS_PUBLICATION_DELAY_HOURS * 3600 - NOW_EPOCH
+))
+if (( GFS_REMAINING_DELAY_SECONDS > 0 )); then
+    GFS_CYCLE_DELAY_HOURS=$((
+        (GFS_REMAINING_DELAY_SECONDS + 3599) / 3600
+    ))
+else
+    GFS_CYCLE_DELAY_HOURS=0
+fi
+echo "GFS cycle delay: ${GFS_CYCLE_DELAY_HOURS} hours"
+
 # submit job and check for failures
 submit_with_check() {
     local jobid
