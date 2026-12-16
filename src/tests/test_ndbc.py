@@ -7,6 +7,7 @@ import gzip
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from urllib.error import URLError
@@ -58,6 +59,7 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         "historical_endpoint": "https://www.ndbc.noaa.gov/data/historical/stdmet",
         "historical_fallback_enabled": True,
         "realtime_retention_days": 45,
+        "realtime_download_workers": 2,
         "historical_download_workers": 2,
         "bbox": [20.0, -130.0, 55.0, -60.0],
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
@@ -117,6 +119,34 @@ def _write_cache(path: Path, reports: list[dict[str, object]]) -> NdbcAsset:
 
 
 class NdbcTest(unittest.TestCase):
+    def test_realtime_station_files_are_downloaded_concurrently(self) -> None:
+        stations = b"""<?xml version="1.0"?>
+<stations>
+  <station id="41001" lat="34.70" lon="-72.70" />
+  <station id="41002" lat="32.10" lon="-75.20" />
+</stations>
+"""
+        station_requests = threading.Barrier(2)
+
+        def get(url: str, *_: object) -> bytes:
+            if url.endswith(".xml"):
+                return stations
+            station_requests.wait(timeout=2.0)
+            return STANDARD_DATA
+
+        with tempfile.TemporaryDirectory() as directory_name:
+            asset = download_ndbc_observations(
+                ANALYSIS_TIME,
+                directory_name,
+                _config(realtime_download_workers=2),
+                http_get=get,
+                now=lambda: datetime(2024, 5, 7, tzinfo=UTC),
+            )
+            payload = json.loads(asset.path.read_text())
+
+        self.assertEqual(payload["stations_considered"], 2)
+        self.assertEqual(payload["stations_with_data"], 2)
+
     def test_station_list_parses_xml_and_text(self) -> None:
         stations = parse_ndbc_station_list(STATIONS_XML)
         self.assertEqual(stations[0]["station_id"], "41001")

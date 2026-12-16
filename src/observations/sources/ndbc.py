@@ -484,10 +484,15 @@ def download_ndbc_observations(
     historical_download_workers = int(
         config.options.get("historical_download_workers", 4)
     )
+    realtime_download_workers = int(
+        config.options.get("realtime_download_workers", 4)
+    )
     if realtime_retention_days < 1:
         raise ValueError("NDBC realtime_retention_days must be positive.")
     if not 1 <= historical_download_workers <= 32:
         raise ValueError("NDBC historical_download_workers must be between 1 and 32.")
+    if not 1 <= realtime_download_workers <= 32:
+        raise ValueError("NDBC realtime_download_workers must be between 1 and 32.")
     if not station_endpoint or not data_endpoint or (
         historical_fallback and not historical_endpoint
     ):
@@ -547,7 +552,9 @@ def download_ndbc_observations(
         or window_end >= retrieved_at - timedelta(days=realtime_retention_days)
     )
     if use_realtime:
-        for station in stations:
+        def fetch_realtime(
+            station: dict[str, Any],
+        ) -> tuple[str, str, list[dict[str, Any]], Exception | None]:
             station_id = station["station_id"]
             url = f"{data_endpoint}/{station_id.lower()}h.txt"
             try:
@@ -559,18 +566,26 @@ def download_ndbc_observations(
                     timeout_seconds,
                     user_agent,
                 )
-                reports.extend(
-                    parse_ndbc_realtime(
-                        body,
-                        station,
-                        start_time=window_start,
-                        end_time=window_end,
-                    )
+                station_reports = parse_ndbc_realtime(
+                    body,
+                    station,
+                    start_time=window_start,
+                    end_time=window_end,
                 )
-                station_urls.append(url)
+                return station_id, url, station_reports, None
             except (FileNotFoundError, RuntimeError, ValueError) as exc:
-                failures[station_id] = str(exc)
-                LOGGER.debug("Skipping NDBC station %s: %s", station_id, exc)
+                return station_id, url, [], exc
+
+        with ThreadPoolExecutor(max_workers=realtime_download_workers) as executor:
+            for station_id, url, station_reports, error in executor.map(
+                fetch_realtime, stations
+            ):
+                if error is None:
+                    reports.extend(station_reports)
+                    station_urls.append(url)
+                    continue
+                failures[station_id] = str(error)
+                LOGGER.debug("Skipping NDBC station %s: %s", station_id, error)
     selected = select_ndbc_reports(reports, analysis, config)
     retrieval_mode = "realtime"
     if not selected and historical_fallback:

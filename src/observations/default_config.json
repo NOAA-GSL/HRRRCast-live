@@ -327,6 +327,7 @@
         "historical_endpoint": "https://www.ndbc.noaa.gov/data/historical/stdmet",
         "historical_fallback_enabled": true,
         "realtime_retention_days": 45,
+        "realtime_download_workers": 4,
         "historical_download_workers": 4,
         "bbox": [20.0, -130.0, 55.0, -60.0],
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
