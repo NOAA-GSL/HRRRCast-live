@@ -14,6 +14,7 @@ from observations.sources import (
     AscatAuthenticationError,
     AscatAvailabilityError,
     MadisAcarsAvailabilityError,
+    MadisRadiosondeAvailabilityError,
     NdbcAvailabilityError,
 )
 
@@ -276,6 +277,50 @@ class ObservationPipelineCliTest(unittest.TestCase):
         messages = "\n".join(captured.output)
         self.assertIn("Skipping optional observation source madis_acars", messages)
         self.assertIn("No causally available MADIS ACARS", messages)
+        self.assertNotIn("Traceback", messages)
+
+    def test_optional_radiosonde_unavailability_is_logged_without_traceback(self) -> None:
+        default_config = ObservationPipelineConfig.load_json(
+            DEFAULT_OBSERVATION_CONFIG
+        )
+        radiosonde_config = ObservationPipelineConfig(
+            tuple(
+                replace(source, enabled=source.source_id == "madis_radiosonde")
+                for source in default_config.sources
+            )
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch(
+                    "make_obs.ObservationPipelineConfig.load_json",
+                    return_value=radiosonde_config,
+                ),
+                patch(
+                    "make_obs.find_hrrr_grid_file",
+                    return_value=Path("grid.grib2"),
+                ),
+                patch(
+                    "make_obs._prepare_source",
+                    side_effect=MadisRadiosondeAvailabilityError(
+                        "No cached MADIS radiosonde files found."
+                    ),
+                ),
+                self.assertLogs("make_obs", level="WARNING") as captured,
+            ):
+                output_paths = prepare_observations(
+                    "normalization.nc",
+                    "2024-05-06T23",
+                    base_dir=directory,
+                    output_dir=directory,
+                    config_path=DEFAULT_OBSERVATION_CONFIG,
+                )
+
+        self.assertNotIn("madis_radiosonde", output_paths)
+        messages = "\n".join(captured.output)
+        self.assertIn(
+            "Skipping optional observation source madis_radiosonde", messages
+        )
+        self.assertIn("No cached MADIS radiosonde files found", messages)
         self.assertNotIn("Traceback", messages)
 
     def test_optional_ascat_unavailability_removes_stale_output(self) -> None:

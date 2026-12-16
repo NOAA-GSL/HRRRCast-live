@@ -105,16 +105,19 @@ def find_local_madis_radiosondes(
     config: ObservationSourceConfig,
 ) -> MadisRadiosondeAsset:
     """Find cached MADIS radiosonde files intersecting the window."""
-    result = find_local_hourly_archive(
-        directory,
-        analysis_time,
-        config,
-        file_prefix="madis_raob",
-        label="MADIS radiosonde",
-        default_endpoint=_DEFAULT_ENDPOINT,
-        default_archive_root=_DEFAULT_ARCHIVE_ROOT,
-        default_dataset_path=_DEFAULT_DATASET_PATH,
-    )
+    try:
+        result = find_local_hourly_archive(
+            directory,
+            analysis_time,
+            config,
+            file_prefix="madis_raob",
+            label="MADIS radiosonde",
+            default_endpoint=_DEFAULT_ENDPOINT,
+            default_archive_root=_DEFAULT_ARCHIVE_ROOT,
+            default_dataset_path=_DEFAULT_DATASET_PATH,
+        )
+    except FileNotFoundError as exc:
+        raise MadisRadiosondeAvailabilityError(str(exc)) from exc
     return MadisRadiosondeAsset(result.paths, result.request_urls, result.retrieved_at)
 
 

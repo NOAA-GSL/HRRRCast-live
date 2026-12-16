@@ -30,6 +30,7 @@ from observations import (
 )
 from observations.sources import (
     MadisRadiosondeAsset,
+    MadisRadiosondeAvailabilityError,
     MetarAsset,
     MetarAvailabilityError,
     MrmsQpeAsset,
@@ -37,6 +38,7 @@ from observations.sources import (
     classify_qpe,
     download_metar_reports,
     download_madis_radiosondes,
+    find_local_madis_radiosondes,
     find_nearest_product,
     find_nearest_scan,
     geostationary_lat_lon,
@@ -492,6 +494,18 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
             self.assertEqual(len(asset.paths), 1)
             self.assertTrue(requested[0].endswith("/20240506_2300.gz"))
             self.assertFalse(asset.path.with_suffix(".nc.part").exists())
+
+    def test_missing_local_cache_is_reported_as_unavailability(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(
+                MadisRadiosondeAvailabilityError,
+                "No cached MADIS radiosonde files",
+            ):
+                find_local_madis_radiosondes(
+                    directory,
+                    datetime(2024, 5, 6, 23, tzinfo=timezone.utc),
+                    self._config(before_minutes=0),
+                )
 
     def test_prepare_maps_qc_passing_temperature_to_model_channel(self) -> None:
         analysis_time = datetime(2024, 5, 6, 23, tzinfo=timezone.utc)

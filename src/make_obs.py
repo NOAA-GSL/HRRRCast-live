@@ -17,6 +17,7 @@ from observations import (
 from observations.sources import (
     AscatAvailabilityError,
     MadisAcarsAvailabilityError,
+    MadisRadiosondeAvailabilityError,
     NdbcAvailabilityError,
     ascat_asset_from_path,
     GoesScanAsset,
@@ -390,6 +391,7 @@ def prepare_observations(
         except (
             AscatAvailabilityError,
             MadisAcarsAvailabilityError,
+            MadisRadiosondeAvailabilityError,
             NdbcAvailabilityError,
         ) as exc:
             if source_config.required or source_ids is not None:
