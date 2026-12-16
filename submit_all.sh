@@ -60,9 +60,6 @@ PMM_TIMEOUT_SECONDS="600"
 NETCDF2GRIB_SECTION3=
 WGRIB2="wgrib2"
 
-# set earthdata token for downloading ASCAT data
-EARTHDATA_TOKEN=""
-
 # submit job and check for failures
 submit_with_check() {
     local jobid

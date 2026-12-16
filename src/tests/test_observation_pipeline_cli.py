@@ -127,8 +127,7 @@ class ObservationPipelineCliTest(unittest.TestCase):
                 patch(
                     "get_obs._download_source",
                     side_effect=AscatAuthenticationError(
-                        "ASCAT download skipped: set EARTHDATA_TOKEN to an "
-                        "Earthdata bearer token to download ASCAT data."
+                        "Earthdata token file does not exist."
                     ),
                 ),
                 self.assertLogs("get_obs", level="WARNING") as captured,
@@ -142,7 +141,7 @@ class ObservationPipelineCliTest(unittest.TestCase):
         self.assertNotIn("ascat", assets)
         messages = "\n".join(captured.output)
         self.assertIn("Skipping optional observation source ascat", messages)
-        self.assertIn("set EARTHDATA_TOKEN", messages)
+        self.assertIn("Earthdata token file does not exist", messages)
         self.assertNotIn("Traceback", messages)
 
     def test_prepares_all_enabled_sources_by_default(self) -> None:

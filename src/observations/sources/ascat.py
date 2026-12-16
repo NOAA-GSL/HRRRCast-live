@@ -2,8 +2,9 @@
 
 Granules are discovered through the public Earthdata CMR API. Native NetCDF
 payloads are protected by Earthdata Login and are downloaded with a bearer
-token from ``EARTHDATA_TOKEN`` (configurable). ASCAT neutral-equivalent 10 m
-wind vectors map directly to the existing model 10 m U/V point channels.
+token read from the configured private ``token_file``.
+ASCAT neutral-equivalent 10 m wind vectors map directly to the existing model
+10 m U/V point channels.
 """
 
 from __future__ import annotations
@@ -169,6 +170,31 @@ def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
     os.replace(temporary, path)
 
 
+def _earthdata_token(config: ObservationSourceConfig) -> str:
+    """Read an Earthdata token from its configured private file."""
+    token_file_value = str(
+        config.options.get(
+            "token_file", "~/earthdata_token.txt"
+        )
+    )
+    token_path = Path(token_file_value).expanduser()
+    if not token_path.is_file():
+        raise AscatAuthenticationError(
+            f"Earthdata token file does not exist: {token_path}."
+        )
+    try:
+        token = token_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise AscatAuthenticationError(
+            f"Unable to read Earthdata token file {token_path}."
+        ) from exc
+    if not token:
+        raise AscatAuthenticationError(
+            f"Earthdata token file is empty: {token_path}."
+        )
+    return token
+
+
 def download_ascat_observations(
     analysis_time: datetime,
     output_directory: str | Path,
@@ -185,13 +211,7 @@ def download_ascat_observations(
     retry_seconds = float(config.options.get("download_retry_seconds", 5.0))
     if timeout <= 0 or attempts < 1 or retry_seconds < 0:
         raise ValueError("Invalid ASCAT timeout or retry settings.")
-    token_env = str(config.options.get("token_env", "EARTHDATA_TOKEN"))
-    token = os.environ.get(token_env, "").strip()
-    if not token:
-        raise AscatAuthenticationError(
-            f"ASCAT download skipped: set {token_env} to an Earthdata bearer "
-            "token to download ASCAT data."
-        )
+    token = _earthdata_token(config)
     user_agent = str(config.options.get("user_agent", "HRRRCast/1.0 (ASCAT ingestion)"))
     lookup = json_get or _default_json_get
     granules_by_url: dict[str, _Granule] = {}

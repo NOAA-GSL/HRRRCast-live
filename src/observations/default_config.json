@@ -409,7 +409,7 @@
         "cmr_endpoint": "https://cmr.earthdata.nasa.gov/search/granules.json",
         "short_names": ["ASCATB-L2-25km", "ASCATC-L2-25km"],
         "bounding_box": [-130, 20, -60, 55],
-        "token_env": "EARTHDATA_TOKEN",
+        "token_file": "~/earthdata_token.txt",
         "variables": ["UGRD10M", "VGRD10M"],
         "direction_convention": "oceanographic_to_degrees_true",
         "quality_reject_mask": 7856832,

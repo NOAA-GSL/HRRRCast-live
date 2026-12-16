@@ -309,9 +309,15 @@ The disabled-by-default `ascat` source queries NASA Earthdata CMR for active
 MetOp-B and MetOp-C `ASCAT*-L2-25km` granules intersecting the assimilation
 window and configured CONUS bounding box. CMR discovery is public. NetCDF
 payloads are downloaded from the protected PO.DAAC archive using a bearer
-token read from `EARTHDATA_TOKEN`; credentials are never written to manifests.
+token read directly from the configured `token_file`. Credentials are never
+written to job scripts, environment variables, or manifests.
 Granule identifiers, source URLs, temporal extents, and retrieval time are
 preserved for provenance.
+
+For batch forecasts, create `~/earthdata_token.txt` outside the public forecast
+directory. The job uses that location by default. To use another location,
+change the ASCAT `token_file` option in the observation configuration. The
+token remains in the file and is read by Python at download time.
 
 Preparation reads swath latitude, longitude, per-row/per-vector time, wind
 speed, oceanographic wind-to direction, and the WVC quality flag. Vectors with

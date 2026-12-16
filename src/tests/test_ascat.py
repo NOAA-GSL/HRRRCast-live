@@ -26,13 +26,16 @@ ANALYSIS = datetime(2024, 5, 7, 2, tzinfo=UTC)
 URL = "https://archive.podaac.earthdata.nasa.gov/podaac-ops-cumulus-protected/ASCATB-L2-25km/sample.nc"
 
 
-def config() -> ObservationSourceConfig:
+def config(
+    token_file: str = "~/earthdata_token.txt",
+) -> ObservationSourceConfig:
     return ObservationSourceConfig(
         source_id="ascat", source_type="ascat", representation=ObservationKind.POINT,
         assimilation_window=AssimilationWindowConfig(180, 0),
         options={
             "short_names": ["ASCATB-L2-25km", "ASCATC-L2-25km"],
-            "bounding_box": [-130, 20, -60, 55], "token_env": "EARTHDATA_TOKEN",
+            "bounding_box": [-130, 20, -60, 55],
+            "token_file": token_file,
             "variables": ["UGRD10M", "VGRD10M"],
             "direction_convention": "oceanographic_to_degrees_true",
             "quality_reject_mask": 7856832, "quality_required": True,
@@ -73,8 +76,13 @@ class AscatTest(unittest.TestCase):
             return cmr_payload()
         def transfer(url, path, token, timeout, user_agent):
             raw_dataset().to_netcdf(path)
-        with tempfile.TemporaryDirectory() as name, patch.dict("os.environ", {"EARTHDATA_TOKEN": "token"}):
-            asset = download_ascat_observations(ANALYSIS, name, config(), json_get=lookup, downloader=transfer)
+        with tempfile.TemporaryDirectory() as name:
+            token_path = Path(name) / "earthdata_token.txt"
+            token_path.write_text("token\n", encoding="utf-8")
+            asset = download_ascat_observations(
+                ANALYSIS, name, config(str(token_path)),
+                json_get=lookup, downloader=transfer,
+            )
             self.assertEqual(len(calls), 2)
             self.assertIn("short_name=ASCATB-L2-25km", calls[0])
             self.assertEqual(len(asset.paths), 1)
@@ -83,19 +91,40 @@ class AscatTest(unittest.TestCase):
             self.assertEqual(manifest["schema"], "hrrrcast-ascat-cmr-cache-v1")
 
     def test_download_requires_earthdata_token(self) -> None:
-        with tempfile.TemporaryDirectory() as name, patch.dict("os.environ", {}, clear=True):
+        with tempfile.TemporaryDirectory() as name:
             lookup = Mock(return_value=cmr_payload())
             with self.assertRaisesRegex(
                 AscatAuthenticationError,
-                "set EARTHDATA_TOKEN.*download ASCAT data",
+                "Earthdata token file does not exist",
             ):
                 download_ascat_observations(
                     ANALYSIS,
                     name,
-                    config(),
+                    config(str(Path(name) / "earthdata_token.txt")),
                     json_get=lookup,
                 )
             lookup.assert_not_called()
+
+    def test_download_reads_configured_earthdata_token_file(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            token_path = Path(name) / "earthdata_token.txt"
+            token_path.write_text("private-token\n", encoding="utf-8")
+            token_path.chmod(0o644)
+            received_tokens: list[str] = []
+
+            def transfer(url, path, token, timeout, user_agent):
+                received_tokens.append(token)
+                raw_dataset().to_netcdf(path)
+
+            download_ascat_observations(
+                ANALYSIS,
+                Path(name) / "output",
+                config(str(token_path)),
+                json_get=lambda *_: cmr_payload(),
+                downloader=transfer,
+            )
+
+            self.assertEqual(received_tokens, ["private-token"])
 
     def test_prepare_filters_quality_and_converts_direction(self) -> None:
         with tempfile.TemporaryDirectory() as name:

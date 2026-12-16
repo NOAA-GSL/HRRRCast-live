@@ -17,9 +17,6 @@ DATAROOT="@[DATAROOT]"
 # conda
 source ${PACKAGEROOT}/etc/env.sh
 
-# earthdata token
-export EARTHDATA_TOKEN="@[EARTHDATA_TOKEN]"
-
 # job
 echo "In get_obs, init_time=${INIT_TIME}"
 python3 ${PACKAGEROOT}/src/get_obs.py ${INIT_TIME} --base_dir ${DATAROOT}
