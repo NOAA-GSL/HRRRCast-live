@@ -2198,6 +2198,107 @@ def compute_observation_density_factors(
     return density_factors
 
 
+def compute_point_guidance_scales(
+    H: Callable,
+    H_adjoint: Callable,
+    *,
+    base_scale: float = 1.0,
+) -> list[tf.Tensor]:
+    """Reduce point guidance where observation stencils overlap."""
+    base = tf.convert_to_tensor(base_scale, dtype=tf.float32)
+    checks = [
+        tf.debugging.assert_rank(
+            base, 0, message="Point-guidance base_scale must be scalar."
+        ),
+        tf.debugging.assert_all_finite(
+            base, "Point-guidance base_scale must be finite."
+        ),
+        tf.debugging.assert_non_negative(
+            base, "Point-guidance base_scale must be non-negative."
+        ),
+    ]
+    with tf.control_dependencies([check for check in checks if check is not None]):
+        base = tf.identity(base)
+
+    density_factors = compute_observation_density_factors(H, H_adjoint)
+    return [
+        tf.stop_gradient(base / density_factor)
+        for density_factor in density_factors
+    ]
+
+
+def compute_background_guidance_scales(
+    H: Callable | None,
+    point_guidance_scales: float | tf.Tensor | Sequence[float | tf.Tensor],
+    *,
+    num_state_channels: int,
+    dense_observed_channels: Sequence[int] = (),
+    minimum_scale: float = 0.05,
+    maximum_scale: float = 0.125,
+) -> tuple[tf.Tensor, float]:
+    """Scale background guidance from density-adjusted point counts.
+
+    Channels with fewer effective point observations receive stronger background
+    guidance. Channels directly constrained by a dense state observation are set
+    to ``minimum_scale``.
+    """
+    if num_state_channels < 1:
+        raise ValueError("num_state_channels must be positive.")
+    if (
+        not np.isfinite(minimum_scale)
+        or not np.isfinite(maximum_scale)
+        or minimum_scale <= 0.0
+        or maximum_scale < minimum_scale
+    ):
+        raise ValueError(
+            "Background guidance scales must be finite, positive, and ordered."
+        )
+
+    effective_counts = np.zeros(num_state_channels, dtype=np.float32)
+    if H is not None:
+        metadata = getattr(H, "metadata", None)
+        if metadata is None:
+            raise ValueError("H must expose observation metadata.")
+        selected_variables = tuple(int(value) for value in metadata.selected_variables)
+        if isinstance(point_guidance_scales, (list, tuple)):
+            scale_blocks = tuple(point_guidance_scales)
+        else:
+            scale_blocks = (point_guidance_scales,) * len(selected_variables)
+        if len(scale_blocks) != len(selected_variables):
+            raise ValueError(
+                "Point-guidance scales must contain one block per selected variable."
+            )
+        for variable_index, station_scales in zip(
+            selected_variables, scale_blocks
+        ):
+            if not 0 <= variable_index < num_state_channels:
+                continue
+            effective_counts[variable_index] = float(
+                tf.reduce_sum(tf.cast(station_scales, tf.float32)).numpy()
+            )
+
+    positive_counts = effective_counts[effective_counts > 0.0]
+    reference_count = (
+        float(np.median(positive_counts)) if positive_counts.size else 1.0
+    )
+    background_scales = (
+        minimum_scale
+        + (maximum_scale - minimum_scale)
+        * reference_count
+        / (effective_counts + reference_count)
+    ).astype(np.float32)
+
+    for channel_index in dense_observed_channels:
+        index = int(channel_index)
+        if not 0 <= index < num_state_channels:
+            raise ValueError(
+                f"Dense-observed channel {index} is outside the state channels."
+            )
+        background_scales[index] = minimum_scale
+
+    return tf.convert_to_tensor(background_scales, dtype=tf.float32), reference_count
+
+
 def _normalize_observation_variances(
     R_obs,
     observation_blocks: list[tf.Tensor],

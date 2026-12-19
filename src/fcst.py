@@ -54,7 +54,8 @@ from score_based_da import (
     create_pseudo_station_locations,
     merge_real_observation_data,
     merge_real_station_locations,
-    compute_observation_density_factors,
+    compute_background_guidance_scales,
+    compute_point_guidance_scales,
 )
 from observations import (
     DEFAULT_OBSERVATION_CONFIG,
@@ -1824,63 +1825,26 @@ class WeatherForecaster:
             # Reduce observation guidance in areas where observation stencils overlap.
             guidance_scale = 1.0
             if H is not None and H_adjoint is not None:
-                observation_density = compute_observation_density_factors(
-                    H, H_adjoint
+                guidance_scale = compute_point_guidance_scales(
+                    H,
+                    H_adjoint,
                 )
-                base_guidance_scales = [
-                    tf.cast(guidance_scale, tf.float32)
-                ] * len(observation_density)
-                guidance_scale = [
-                    scale / density
-                    for scale, density in zip(
-                        base_guidance_scales, observation_density
-                    )
-                ]
 
             # Increase background guidance smoothly as effective observation
             # counts decrease. Summing the inverse-density station scales
             # discounts observations whose operator stencils overlap.
-            effective_observation_counts = np.zeros(
-                num_sda_channels, dtype=np.float32
+            dense_observed_channels = tuple(
+                channel
+                for channel in (mrms_channel_index, mrms_qpe_channel_index)
+                if channel is not None
             )
-            if H is not None and H_adjoint is not None:
-                for variable_index, station_scales in zip(
-                    H.metadata.selected_variables, guidance_scale
-                ):
-                    effective_observation_counts[int(variable_index)] = float(
-                        tf.reduce_sum(station_scales).numpy()
-                    )
-
-            background_observation_counts = effective_observation_counts[
-                :self.predicted_channels
-            ]
-            positive_effective_counts = background_observation_counts[
-                background_observation_counts > 0.0
-            ]
-            reference_observation_count = (
-                float(np.median(positive_effective_counts))
-                if positive_effective_counts.size
-                else 1.0
-            )
-            minimum_background_scale = 0.05
-            maximum_background_scale = 2.5 * minimum_background_scale
-            background_guidance_scale = (
-                minimum_background_scale
-                + (maximum_background_scale - minimum_background_scale)
-                * reference_observation_count
-                / (
-                    background_observation_counts
-                    + reference_observation_count
+            background_guidance_scale, reference_observation_count = (
+                compute_background_guidance_scales(
+                    H,
+                    guidance_scale,
+                    num_state_channels=self.predicted_channels,
+                    dense_observed_channels=dense_observed_channels,
                 )
-            ).astype(np.float32)
-
-            if mrms_channel_index is not None:
-                background_guidance_scale[mrms_channel_index] = minimum_background_scale
-            if mrms_qpe_channel_index is not None:
-                background_guidance_scale[mrms_qpe_channel_index] = minimum_background_scale
-
-            background_guidance_scale = tf.convert_to_tensor(
-                background_guidance_scale, dtype=tf.float32
             )
             logger.info(
                 "Background guidance uses density-adjusted observation counts "
