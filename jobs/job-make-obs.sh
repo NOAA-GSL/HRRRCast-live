@@ -9,14 +9,12 @@
 #SBATCH --time=@[MAKE_OBS_WALLTIME]
 #SBATCH --deadline=@[DEADLINE]
 
-# set vars
+set -eo pipefail
+
 INIT_TIME="@[INIT_TIME]"
 PACKAGEROOT="@[PACKAGEROOT]"
 DATAROOT="@[DATAROOT]"
+ENVMODE="@[ENVMODE]"
 
-# conda
-source ${PACKAGEROOT}/etc/env.sh
-
-# job
-echo "In make_obs, init_time=${INIT_TIME}"
-python3 ${PACKAGEROOT}/src/make_obs.py ${PACKAGEROOT}/net-diffusion/normalize-stats.nc ${INIT_TIME} --base_dir ${DATAROOT} --output_dir ${DATAROOT}
+source "${PACKAGEROOT}/etc/env.sh"
+bash "${PACKAGEROOT}/scripts/make-obs.sh" "${INIT_TIME}" "${PACKAGEROOT}" "${DATAROOT}"

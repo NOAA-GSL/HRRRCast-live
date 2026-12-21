@@ -1,308 +1,332 @@
-# HRRRCast (Live Pipeline)
+# HRRRCast Live Pipeline
 
-HRRRCast is a neural network-based, high‑resolution regional weather forecasting system leveraging HRRR analyses/forecasts and GFS boundary conditions. The live pipeline now features unified logging utilities, per‑variable/level normalization, enhanced APCP (precipitation) sourcing, HRRR→model downsampling, GFS→HRRR interpolation, diffusion (probabilistic) and deterministic model support, and NetCDF→GRIB2 export.
+HRRRCast is a neural-network weather forecasting emulator of the High-Resolution Rapid Refresh (HRRRR) model.
 
-## Table of Contents
+This guide focuses on installing the runtime and executing the complete
+pipeline. Run commands from the repository root unless stated otherwise.
 
+## Contents
+
+- [Requirements](#requirements)
 - [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Ensemble and PMM Support](#ensemble-and-pmm-support)
-- [End‑to‑End Pipeline](#end-to-end-pipeline)
-- [Model Usage](#model-usage)
-- [Data & Channels](#data--channels)
-- [Diagnostic Variables](#diagnostic-variables)
-- [APCP Handling Logic](#apcp-handling-logic)
-- [GRIB2 Export](#grib2-export)
-- [Outputs & Naming](#outputs--naming)
-- [Available Models](#available-models)
-- [Logging & Utilities](#logging--utilities)
+- [Run with Slurm](#run-with-slurm)
+- [Run without Slurm](#run-without-slurm)
+- [Optional runtime configuration](#optional-runtime-configuration)
+- [Data assimilation](#data-assimilation)
+- [Pipeline stages](#pipeline-stages)
+- [Outputs](#outputs)
 - [Troubleshooting](#troubleshooting)
-- [Contributing](#contributing)
-- [License](#license)
 - [Citation](#citation)
-- [Support](#support)
+
+## Requirements
+
+- Linux with Bash, GNU `date`, and GNU `grep` with PCRE support
+- Miniconda, Anaconda, or Miniforge
+- Git LFS for the model files
+- Internet access for the HRRR/GFS downloads and the first Cartopy data download
+- A CUDA-capable GPU for practical forecast inference
+- Slurm is optional; without it, the rendered jobs run locally with Bash
+
+The Conda environment uses Python 3.10 and TensorFlow 2.15. The data-download,
+preprocessing, and plotting stages are CPU workloads. The supplied forecast
+Slurm template requests one NVIDIA H100 GPU, but the portable task scripts can
+be run on another suitable GPU after adjusting the scheduler resources.
+
+The repository must contain these runtime artifacts:
+
+- `net-diffusion/model.keras` — forecast model
+- `net-diffusion/normalize-stats.nc` — normalization statistics
+- `net-diffusion/model_da.keras` — data-assimilation model, required only when
+  `RUNDA=YES`
+
+The model files are stored with Git LFS. A small text file beginning with
+`version https://git-lfs.github.com/spec/v1` is an LFS pointer, not a usable
+model.
 
 ## Installation
 
-### Prerequisites
+### Standard installation
 
-- Miniconda3 or Anaconda
-- CUDA-compatible GPU (recommended) or CPU
-- Internet connection (for initial setup)
-
-### Standard Installation (GPU/CPU with Internet)
-
-1. Install Miniconda3 if not already installed
-2. Clone this repository and navigate to the project directory
-3. Install the environment using the provided configuration:
+Install Git LFS before cloning, then create the Conda environment:
 
 ```bash
+git lfs install
+git clone https://github.com/NOAA-GSL/HRRRCast-live.git
+cd HRRRCast-live
+git lfs pull
 conda env create -f environment.yaml
 conda activate hrrrcast
 ```
 
-### HPC Installation (No Internet on Compute Nodes)
+For an existing checkout:
 
-For HPC environments like Ursa where compute nodes lack internet access:
+```bash
+git lfs install
+git lfs pull
+git lfs checkout
+conda env update -n hrrrcast -f environment.yaml --prune
+conda activate hrrrcast
+```
+
+Verify that the required files and installed executable are available:
+
+```bash
+test -s net-diffusion/model.keras
+test -s net-diffusion/normalize-stats.nc
+command -v wgrib2
+python -c "import tensorflow as tf; print(tf.__version__)"
+```
+
+Cartopy downloads Natural Earth assets on first use. Run one plot while internet
+access is available, or pre-populate Cartopy's data directory before executing
+plots on an offline compute node.
+
+### Ursa installation
+
+On an Ursa login node, use the provided installer. It advertises CUDA 12.0 to
+Conda while resolving the environment:
 
 ```bash
 ./install_env_ursa.sh
+conda activate hrrrcast
 ```
 
-This script handles CUDA availability simulation on login nodes.
+### Updating an existing environment
 
-### Post-Installation Configuration
-
-1. **Configure Environment Paths**: Edit the environment files in the `etc/` directory to match your conda installation directory
-
-2. **Download Cartopy Shapefiles** (for plotting functionality):
-   ```bash
-   python -c "import cartopy.io.shapereader as shpreader; shpreader.natural_earth()"
-   ```
-
-## Quick Start
-
-### Running Forecasts
-
-Use the provided submission script to run forecasts:
+After `environment.yaml` changes, update rather than recreate the environment:
 
 ```bash
-./submit_all.sh <INIT_TIME> <LEAD_HOUR> <N_ENSEMBLES> <N_GPUS> <ACCNR>
+conda env update -n hrrrcast -f environment.yaml --prune
 ```
 
-- `INIT_TIME`: Initialization time in format `YYYY-MM-DDTHH` (e.g., `2024-05-06T23`)
-- `LEAD_HOUR`: Number of forecast hours (e.g., `6`)
-- `N_ENSEMBLES`: Number of ensemble members to run (default: `1`)
-- `N_GPUS`: Number of GPUs to use for parallel forecast jobs (default: `1`)
-- `ACCNR`: (Optional) Account number for SLURM jobs (default: `gsd-hpcs`)
+## Run with Slurm
 
-**Example**: Run a 6-hour ensemble forecast with 10 members on 2 GPUs starting from May 6, 2024 at 23:00 UTC:
+The main entry point is:
+
+```bash
+./submit_all.sh INIT_TIME LEAD_HOUR N_ENSEMBLES N_GPUS [PACKAGEROOT] [DATAROOT] [RUNPLOT] [RUNCLEANUP] [RUNDA]
+```
+
+| Argument | Meaning | Default |
+|---|---|---|
+| `INIT_TIME` | Initialization time in `YYYY-MM-DDTHH` format | `2024-05-16T23` |
+| `LEAD_HOUR` | Final forecast lead hour | `18` |
+| `N_ENSEMBLES` | Number of forecast members | `1` |
+| `N_GPUS` | Number of forecast/plot array slots | `1` |
+| `PACKAGEROOT` | Repository root | Current directory |
+| `DATAROOT` | Download, intermediate, output, and log root | Current directory |
+| `RUNPLOT` | Render and run plots: `YES` or `NO` | `YES` |
+| `RUNCLEANUP` | Remove intermediate files after the workflow: `YES` or `NO` | `NO` |
+| `RUNDA` | Download, prepare, and assimilate observations: `YES` or `NO` | `NO` |
+
+Although defaults exist, explicitly supply the first four arguments for
+reproducible runs. Run the command from the repository root when omitting
+`PACKAGEROOT`.
+
+Example: run a 6-hour, 10-member forecast using two GPU slots:
+
 ```bash
 ./submit_all.sh 2024-05-06T23 6 10 2
 ```
 
-### Manual Forecast, Plotting & GRIB Export
-
-#### Forecast
-
-You can run the forecast script directly:
+To keep data outside the source tree:
 
 ```bash
-python src/fcst.py <model_path> <inittime> <lead_hours> --members 0-2 --output_dir <output_dir> [--no_diffusion] [--base_dir <dir>]
+./submit_all.sh 2024-05-06T23 6 10 2 "$(pwd)" /path/to/hrrrcast-data YES NO NO
 ```
 
-- `model_path`: Path to the trained model (e.g., `net-diffusion/model.keras`)
-- `inittime`: Initialization time (e.g., `2024-05-06T23`)
-- `lead_hours`: Number of forecast hours (e.g., `6`)
-- `--members`: List or range of ensemble member IDs (e.g., `0-2 4 6-7`)
-- `--no_diffusion`: Use deterministic model (default is diffusion/ensemble)
-- `--base_dir`: Base directory for input files (default: `./`)
-- `--output_dir`: Output directory for forecast files (default: `./`)
+Before submitting anything, `submit_all.sh` renders every job under
+`DATAROOT/logs/`, checks for unresolved template variables, and validates each
+script with `bash -n`. It then submits the complete dependency graph with
+`sbatch`. Forecast and member plotting use arrays from `0` through
+`N_GPUS - 1`; the portable scripts divide ensemble members among those slots.
 
-#### Plotting
+For two or more members, the workflow also computes ensemble mean, spread, and
+probability products. Set `RUNPLOT=NO` to skip all plots. Set `RUNCLEANUP=YES`
+with care: cleanup deletes intermediate products under the initialization
+cycle directory and preserves only files matching `hrrrcast.*.pgrb2*`.
 
-To plot the forecast output for all hours 0 to N for each member:
+## Run without Slurm
+
+When `sbatch` is unavailable, `submit_all.sh` still renders and validates all
+job scripts and then runs them locally with Bash in dependency order. No
+additional commands are required.
+
+Run a one-member, one-GPU-slot workflow:
 
 ```bash
-python src/plot.py <inittime> <lead_hour> --members 0-2 --forecast_dir <forecast_dir> --output_dir <output_dir>
+./submit_all.sh 2024-05-06T23 6 1 1
 ```
 
-- `inittime`: Initialization time (e.g., `2024-05-06T23`)
-- `lead_hour`: Maximum forecast hour to plot (e.g., `6`)
-- `--members`: List or range of member IDs (e.g., `0-2 4 pmm`)
-- `--forecast_dir`: Directory containing forecast files (default: `./`)
-- `--output_dir`: Output directory for plots (default: `./`)
-- `--observation_dir`: Base directory containing prepared `YYYYMMDD/HH/*_obs.npz` archives. Matching point observations and dense-observation contours are overlaid on hour-0 member and average plots only (not spread or probability products).
-- `--observation_norm_file`: Optional normalization NetCDF override for converting prepared observations back to physical units. By default, the archive's recorded file is used when available, otherwise `net-diffusion/normalize-stats.nc` is used.
+Local execution is sequential: downloads, preparation, forecast task indices,
+plots, ensemble processing, and cleanup run one at a time. For multiple GPU
+slots, the script executes every task index from `0` through `N_GPUS - 1` in
+sequence. This preserves the dependency graph and avoids launching multiple
+GPU processes on the same workstation. The rendered wrappers remain available
+under `DATAROOT/logs/`; their `#SBATCH` lines are comments when invoked by Bash.
 
-For example, add `--observation_dir <prepared_obs_dir>` to compare the assimilated hour-0 analysis against the observations used by data assimilation. GOES ABI channels are skipped because they do not have corresponding forecast variables; MRMS is drawn as labeled REFC contours, and matching point values are drawn as colored markers.
+## Optional runtime configuration
 
-**Note:** This will generate plots for all hours from 0 to `lead_hour` (inclusive) for each member, saving each hour's plots in a separate subdirectory.
+No environment variables are required for the usual configured run. The
+defaults select `URSA` when `sbatch` is available and `GENERIC` otherwise, find
+the `hrrrcast` Conda environment, and use `wgrib2` from `PATH`. If one of those
+assumptions is wrong, the resulting error identifies the setting to override.
 
-#### GRIB2 Output (default)
+Every rendered job sources `etc/env.sh`. The available overrides are:
 
-Forecasts run via `src/fcst.py` write **both NetCDF and GRIB2** outputs by default (per-hour files during rollout). GRIB2 export uses `grib2io`, `eccodes`, and system `wgrib2`.
+| Variable | Purpose | Default |
+|---|---|---|
+| `ENVMODE` | Machine setup: `URSA`, `OPN`, or `GENERIC` | `URSA` when `sbatch` exists; otherwise `GENERIC` |
+| `HRRRCAST_CONDA_ROOT` | Conda installation root containing `etc/profile.d/conda.sh` | Site path for `URSA`/`OPN`; auto-discovery for `GENERIC` |
+| `HRRRCAST_CONDA_ENV` | Conda environment name | `hrrrcast` |
+| `WGRIB2` | `wgrib2` command or executable path | `wgrib2` |
+| `ACCNR` | Slurm account for CPU jobs | `gsd-hpcs` |
+| `FCST_ACCNR` | Slurm account for forecast jobs | Value of `ACCNR` |
+| `FCST_QOS` | Forecast Slurm QoS | `gpuwf` |
+| `FCST_RESERVATION` | Optional forecast reservation | Empty |
 
-If you need a standalone conversion utility, use `src/nc2grib.py` (see `Netcdf2Grib`).
+The job templates in `jobs/` contain Ursa-oriented partitions and resource
+requests. Before submitting on another Slurm cluster, update their `#SBATCH`
+partition, GPU, QoS, memory, and CPU directives for that system. The scientific
+commands are kept separately in `scripts/` and contain no scheduler directives.
 
-## Ensemble and PMM Support
+## Data assimilation
 
-- For diffusion/ensemble forecasts, use `--members` to specify which ensemble members to run and plot.
-- The system supports ranges (e.g., `0-2`), comma-separated, and non-integer IDs (e.g., `pmm` for ensemble mean).
-- The PMM (Probability-Matched Mean) is computed and plotted automatically when running in ensemble mode.
+Set the ninth positional argument to `YES` to enable observation download,
+preparation, and score-based data assimilation:
 
-## End-to-End Pipeline
-
-| Stage | Script | Key Actions |
-|-------|--------|-------------|
-| 1. Download HRRR analyses + prior hour f01 surface | `src/get_ics.py` | Fetches pressure & surface GRIB plus previous hour 1h surface forecast (for APCP fallback) |
-| 2. Build IC dataset | `src/make_ics.py` | Reads HRRR GRIB, applies per‑variable / per‑level normalization, log transforms, APCP replacement strategy, saves `.npz` |
-| 3. Download GFS boundary GRIBs | `src/get_bcs.py` | Selects appropriate synoptic cycle(s); can ensure required f006 and window coverage |
-| 4. Build BC dataset | `src/make_bcs.py` | Interpolates GFS fields to downsampled HRRR grid (xESMF), normalizes, APCP future synoptic sourcing, saves `.npz` |
-| 5. Run forecast | `src/fcst.py` | Loads IC + BC arrays, assembles inputs, runs deterministic or diffusion model, writes per-hour NetCDF **and GRIB2** outputs |
-| 6. Plot results | `src/plot.py` | Parallel (per lead hour) map plots for pressure & surface variables + summary panels |
-| 7. (Optional) Standalone GRIB2 export | `src/nc2grib.py` | Converts NetCDF member/mean outputs to GRIB2 with parameter metadata |
-
-All scripts use centralized utilities in `src/utils.py` for logging (`setup_logging`), directory creation, datetime validation, and resilient downloading.
-
-GFS boundary downloads account for publication latency by selecting the latest
-six-hour cycle at or before `inittime - cycle_delay_hours`. The default delay is
-0 hours, preserving the original cycle selection. With a 4-hour delay,
-initialization times 04Z–09Z use the 00Z GFS cycle and 10Z–15Z use the 06Z
-cycle. Set `--cycle_delay_hours` when running `src/get_bcs.py` directly. Batch
-runs default to a 4-hour publication window and calculate the delay as the
-positive remainder of `4 hours - (current UTC time - inittime)`, rounded up to
-a whole hour. Thus, an initialization at least 4 hours old uses a zero delay.
-Set `GFS_PUBLICATION_DELAY_HOURS` to change the publication window.
-
-## Model Usage
-
-### Loading Models
-
-Load trained models using TensorFlow/Keras:
-
-```python
-import tensorflow as tf
-
-model = tf.keras.models.load_model("net-deterministic/model.keras", safe_mode=False, compile=False)
+```bash
+./submit_all.sh 2024-05-06T23 6 1 1 \
+  "$(pwd)" /path/to/hrrrcast-data YES NO YES
 ```
 
-### Input/Output Dimensions
+This additionally runs:
 
-The spatial grid (530×900) represents every other grid point from the original HRRR grid (1059×1799).
+1. `job-get-obs.sh` with the other download jobs.
+2. `job-make-obs.sh` after both HRRR IC and observation downloads succeed.
+3. Forecast jobs with `--run_da` and `net-diffusion/model_da.keras`.
 
-## Data & Channels
+Observation sources and availability windows are configured in
+`src/observations/default_config.json`. Some MADIS sources use
+`MADIS_USERNAME` and `MADIS_PASSWORD`. Sources that are unavailable at a given
+analysis time may be optional according to the configuration. See
+`src/observations/README.md` for source-specific credentials, behavior, and
+manual commands.
 
-Channel counts are dynamic and driven by configuration in `make_ics.py` / `make_bcs.py`. Use those scripts (or `fcst.py`) to confirm the exact channel counts for a given model. The default configuration in `make_ics.py` is:
+## Pipeline stages
 
-| Category | Components | Count (default) |
-|----------|------------|-----------------|
-| Pressure-level variables | 6 vars × 20 levels (UGRD,VGRD,VVEL,TMP,HGT,SPFH) | 120 |
-| Surface dynamic variables | 18 (PRES, MSLMA, REFC, T2M, UGRD10M, VGRD10M, UGRD80M, VGRD80M, D2M, TCDC, LCDC, MCDC, HCDC, VIS, APCP, HGTCC, CAPE, CIN) | 18 |
-| Static constants | LAND, OROG | 2 |
-| Lead time (per step, autoregressive) | 1 | 1 |
-| Total model input (IC) | 120 + 18 + 2 + 1 | 141 |
+| Stage | Rendered job | Portable task | Main program | Dependency |
+|---|---|---|---|---|
+| Download HRRR initial conditions | `job-get-ics.sh` | `scripts/get-ics.sh` | `src/get_ics.py` | None |
+| Download GFS boundary conditions | `job-get-bcs.sh` | `scripts/get-bcs.sh` | `src/get_bcs.py` | None |
+| Download observations (optional) | `job-get-obs.sh` | `scripts/get-obs.sh` | `src/get_obs.py` | None |
+| Prepare initial conditions | `job-make-ics.sh` | `scripts/make-ics.sh` | `src/make_ics.py` | HRRR download succeeds |
+| Prepare boundary conditions | `job-make-bcs.sh` | `scripts/make-bcs.sh` | `src/make_bcs.py` | GFS download succeeds |
+| Prepare observations (optional) | `job-make-obs.sh` | `scripts/make-obs.sh` | `src/make_obs.py` | HRRR and observation downloads succeed |
+| Forecast | `job-fcst.sh` | `scripts/forecast.sh` | `src/fcst.py` | All enabled preparation jobs succeed |
+| Plot members (optional) | `job-plot.sh` | `scripts/plot.sh` | `src/plot.py` | Forecast array succeeds |
+| Compute ensemble products | `job-compute-pmm.sh` | `scripts/compute-pmm.sh` | `src/compute_pmm.py` | Forecast output becomes available |
+| Plot ensemble products (optional) | `job-plot-pmm.sh` | `scripts/plot.sh` | `src/plot.py` | Ensemble processing succeeds |
+| Cleanup (optional) | `job-cleanup.sh` | `scripts/cleanup.sh` | — | Final enabled downstream job finishes |
 
-The forecast model typically predicts only the dynamic meteorological fields (pressure-level + surface set, excluding static + lead-time). The exact predicted channel count is inferred automatically in `fcst.py` and depends on the model configuration.
+The batch workflow accounts for GFS publication latency using a four-hour
+window. For recent initialization times it selects an older available GFS cycle;
+initializations at least four hours old use no cycle delay.
 
-## Diagnostic Variables
+## Outputs
 
-Diagnostics are computed in [src/diagnostics.py](src/diagnostics.py) via `compute_diagnostics()`. You can run all diagnostics or select a subset with `include`/`exclude` flags.
+Cycle-specific inputs and outputs are stored beneath:
 
-Available diagnostic groups (see function docstrings for full variable lists):
-
-- **Surface thermodynamics**: R2M, SPFH2M, POT2M
-- **Column-integrated**: PWAT
-- **Precipitation diagnostics**: CRAIN, CFRZR, and related masks/fractions
-- **Wind diagnostics**: GUST, GUST_FACTOR, GUST_CONV, WIND_10M, WIND_MAX
-- **Convective diagnostics**: shear, helicity, vorticity, storm motion, updraft helicity, and vertical velocity extrema
-- **Vertical profile**: 0°C isotherm height/pressure and RH_0C
-
-## APCP Handling Logic
-
-Accumulated precipitation (APCP / total precipitation) is not reliable directly from the HRRR analysis or isolated GFS lead files for sub‑hour windows, so the pipeline applies tiered sourcing:
-
-1. **Initial Conditions (`make_ics.py`)**: Replace analysis APCP with prior hour 1‑hour forecast accumulation file (`*_surface_f01.grib2`) downloaded by `get_ics.py`.
-2. **Boundary Conditions (`make_bcs.py`)**: For each valid time, attempt to replace APCP with the field from the nearest future synoptic GFS cycle (> valid time). If that GRIB file exists it is interpolated and substituted; otherwise keep current lead’s APCP.
-3. **(Optional future)**: If cumulative fields from consecutive future hours are available, compute 1‑hour increments (difference of cumulative precipitation); current implementation substitutes directly (documented for transparency).
-
-Logging clearly notes when APCP is substituted (INFO) or when fallback occurs (DEBUG/WARNING).
-
-## GRIB2 Export
-
-GRIB2 export is handled in `src/fcst.py` during forecasts. For standalone conversion, `nc2grib.py` converts NetCDF forecast outputs to GRIB2 with:
-* Parameter overrides (`GRIB_PARAM_OVERRIDE`) and center metadata
-* Cube attribute mapping (`ATTR_MAPS`)
-* Optional index generation via `wgrib2` (`.idx` files)
-
-Dependencies: `grib2io`, `eccodes`, `wgrib2`. These are optional and not required for core inference/plotting.
-
-## Outputs & Naming
-
-Forecast outputs are written per hour into:
-
-```
-<output_dir>/<YYYYMMDD>/<HH>/
+```text
+DATAROOT/YYYYMMDD/HH/
 ```
 
-Where `<YYYYMMDD>` and `<HH>` come from the initialization time.
+Important products include:
 
-**NetCDF** (per hour):
+- Prepared initial conditions: `hrrr_YYYYMMDD_HH.npz`
+- Prepared boundary conditions: `gfs_YYYYMMDD_HH.npz`
+- Prepared observations: `<source_id>_obs.npz`
+- Member NetCDF: `hrrrcast_mNN_fHH.nc`
+- Ensemble NetCDF: `hrrrcast_avg_fHH.nc` and `hrrrcast_spr_fHH.nc`
+- Member GRIB2: `hrrrcast.mNN.tCCz.pgrb2.fHH`
+- Ensemble GRIB2: `hrrrcast.avg.tCCz.pgrb2.fHH`, plus spread and probability products
+- Plots: `mem<product>_leadHHh/`
+- Rendered jobs and Slurm logs: `DATAROOT/logs/`
 
-- Members: `hrrrcast_mem<NN>_f<HH>.nc` (e.g., `hrrrcast_mem0_f03.nc`)
-- Ensemble mean: `hrrrcast_avg_f<HH>.nc`
-
-**GRIB2** (per hour):
-
-- Members: `hrrrcast.m<NN>.t<HH>z.pgrb2.f<HH>`
-- Ensemble mean: `hrrrcast.avg.t<HH>z.pgrb2.f<HH>`
-
-Hour `f00` is written for the initial state when per-hour outputs are enabled.
-
-## Available Models
-
-| Model | Use |
-|-------|------------|
-| net-diffusion | For probabilistic forecast |
-
-## Logging & Utilities
-
-All major scripts (`get_ics.py`, `make_ics.py`, `get_bcs.py`, `make_bcs.py`, `fcst.py`, `plot.py`, `nc2grib.py`) use centralized helpers in `src/utils.py`:
-
-| Function | Purpose |
-|----------|---------|
-| `setup_logging(level)` | Idempotent root logger config |
-| `validate_datetime(str)` | Flexible datetime parsing → padded components |
-| `make_directory(path)` | Recursive directory creation |
-| `download_file_with_retry(url, path, ...)` | Simple resilient downloader with progress |
-
-Customize log verbosity with `--log_level` on each CLI.
+Here `NN` is the zero-padded member number, `CC` is the initialization cycle
+hour, and `HH` is the zero-padded forecast lead hour.
 
 ## Troubleshooting
 
-### Common Issues
+### `sbatch` is not available
 
-1. **CUDA Out of Memory**: Use the smaller model or reduce batch size
-2. **Missing Cartopy Shapefiles**: Run the cartopy download command in post-installation
-3. **Environment Path Issues**: Verify conda paths in `etc/` configuration files
-4. **Missing Optional Libraries**: Plotting works without Cartopy (falls back); GRIB2 export requires extra libs
-5. **Model Loading Errors**: Ensure `safe_mode=False` when loading models
+This is expected on a workstation. The job scripts are still rendered under
+`DATAROOT/logs/` and are executed locally in dependency order.
 
-### Performance Tips
+### Conda cannot be initialized
 
-- Use GPU acceleration when available
-- For large-scale runs, consider batch processing
-- Monitor memory usage during rollout forecasts
+Use `ENVMODE=GENERIC` and set `HRRRCAST_CONDA_ROOT` to the installation root,
+not the environment directory. The expected initialization file is:
 
-## Contributing
+```text
+$HRRRCAST_CONDA_ROOT/etc/profile.d/conda.sh
+```
 
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests if applicable
-5. Submit a pull request
+### A model file is only a few bytes
+
+It is probably a Git LFS pointer. Materialize the model files:
+
+```bash
+git lfs pull
+git lfs checkout
+```
+
+### Slurm rejects a partition, QoS, account, or GPU request
+
+The supplied `jobs/` templates target the configured NOAA environment. Override
+account/QoS variables where sufficient, or edit the `#SBATCH` directives to
+match the destination cluster.
+
+### Cartopy fails on an offline node
+
+Allow one plotting run to download Natural Earth assets before moving to the
+offline node, or copy a populated Cartopy data directory and configure Cartopy
+to use it.
+
+### GPU memory is exhausted
+
+Reduce the number of members assigned to a GPU by increasing `N_GPUS`, or
+adjust the forecast batch/resource settings for the available accelerator.
 
 ## License
+
 MIT License. See [LICENSE](LICENSE).
 
 ## Citation
 
-If you use HRRRCast in your research, please cite:
+If you use HRRRCast in research, please cite:
 
-    @misc{abdi2025hrrrcastdatadrivenemulatorregional,
-          title={HRRRCast: a data-driven emulator for regional weather forecasting at convection allowing scales}, 
-          author={Daniel Abdi and Isidora Jankov and Paul Madden and Vanderlei Vargas and Timothy A. Smith and Sergey Frolov and Montgomery Flora and Corey Potvin},
-          year={2025},
-          eprint={2507.05658},
-          archivePrefix={arXiv},
-          primaryClass={physics.ao-ph},
-          url={https://arxiv.org/abs/2507.05658}, 
-    }
+```bibtex
+@misc{abdi2025hrrrcastdatadrivenemulatorregional,
+    title={HRRRCast: a data-driven emulator for regional weather forecasting at convection allowing scales},
+    author={Daniel Abdi and Isidora Jankov and Paul Madden and Vanderlei Vargas and Timothy A. Smith and Sergey Frolov and Montgomery Flora and Corey Potvin},
+    year={2025},
+    eprint={2507.05658},
+    archivePrefix={arXiv},
+    primaryClass={physics.ao-ph},
+    url={https://arxiv.org/abs/2507.05658}
+}
+```
+```bibtex
+@misc{abdi2026operationaldatadrivenregionalweather,
+    title={Towards operational data-driven regional weather forecasting: extreme-event skill and near-real-time verification with HRRRCast}, 
+    author={Daniel Abdi and Isidora Jankov and Vanderlei Vargas and Paul Madden and Emily Carpenter and Travis Wilson and Jeff Hamilton and Molly Smith and Lindsay Blank and Linlin Cui and Jun Wang and Matthew Mahalik},
+    year={2026},
+    eprint={2610.36186},
+    archivePrefix={arXiv},
+    primaryClass={physics.ao-ph},
+    url={https://arxiv.org/abs/2610.36186}, 
+}
+```
 
-## Support
-
-For questions or issues not covered in this README, please open an issue in the repository or contact the development team.
-
----
-
-*This README reflects the live pipeline as of 2026-02-23. Refer to source code and the cited paper for deeper architectural details.*
+For questions or problems not covered here, open an issue in this repository.

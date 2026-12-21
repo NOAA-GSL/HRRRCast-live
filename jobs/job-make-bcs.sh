@@ -9,15 +9,13 @@
 #SBATCH --deadline=@[DEADLINE]
 #SBATCH --exclusive
 
-# set vars
+set -eo pipefail
+
 INIT_TIME="@[INIT_TIME]"
 LEAD_HOUR=@[LEAD_HOUR]
-PACKAGEROOT=@[PACKAGEROOT]
-DATAROOT=@[DATAROOT]
+PACKAGEROOT="@[PACKAGEROOT]"
+DATAROOT="@[DATAROOT]"
+ENVMODE="@[ENVMODE]"
 
-# conda
-source ${PACKAGEROOT}/etc/env.sh
-
-# job
-echo "In make_bcs, init_time=${INIT_TIME}, lead_hour=${LEAD_HOUR}"
-python3 ${PACKAGEROOT}/src/make_bcs.py ${PACKAGEROOT}/net-diffusion/normalize-stats.nc ${INIT_TIME} ${LEAD_HOUR} --base_dir ${DATAROOT} --output_dir ${DATAROOT}
+source "${PACKAGEROOT}/etc/env.sh"
+bash "${PACKAGEROOT}/scripts/make-bcs.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}"

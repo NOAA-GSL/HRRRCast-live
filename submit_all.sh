@@ -1,18 +1,25 @@
 #!/bin/bash
 
-set -x
+set -eo pipefail
 
-INIT_TIME=${1:-"2024-07-17T23"}
+INIT_TIME=${1:-"2024-05-06T23"}
 LEAD_HOUR=${2:-18}
 N_ENSEMBLES=${3:-1}
 N_GPUS=${4:-1}
+
 PACKAGEROOT=${5:-`pwd`}
 DATAROOT=${6:-`pwd`}
 RUNPLOT=${7:-"YES"}
-ENVMODE=${8:-``}
-RUNCLEANUP=${9:-"NO"}
-RUNDA=${10:-"NO"}
+RUNCLEANUP=${8:-"NO"}
+RUNDA=${9:-"NO"}
 
+if [[ -z "${ENVMODE:-}" ]]; then
+    if command -v sbatch >/dev/null 2>&1; then
+        ENVMODE="URSA"
+    else
+        ENVMODE="GENERIC"
+    fi
+fi
 ACCNR=${ACCNR:-gsd-hpcs}
 FCST_ACCNR=${FCST_ACCNR:-$ACCNR}
 FCST_QOS=${FCST_QOS:-gpuwf}
@@ -54,11 +61,11 @@ else
 fi
 
 # set environment variables
-PMM_POLL_SECONDS="60"
-PMM_MIN_AGE_SECONDS="90"
-PMM_TIMEOUT_SECONDS="600"
-NETCDF2GRIB_SECTION3=
-WGRIB2="wgrib2"
+PMM_POLL_SECONDS=${PMM_POLL_SECONDS:-60}
+PMM_MIN_AGE_SECONDS=${PMM_MIN_AGE_SECONDS:-90}
+PMM_TIMEOUT_SECONDS=${PMM_TIMEOUT_SECONDS:-600}
+NETCDF2GRIB_SECTION3=${NETCDF2GRIB_SECTION3:-}
+WGRIB2=${WGRIB2:-wgrib2}
 
 # GFS delay is 4 hrs
 GFS_PUBLICATION_DELAY_HOURS=4
@@ -76,88 +83,164 @@ else
 fi
 echo "GFS cycle delay: ${GFS_CYCLE_DELAY_HOURS} hours"
 
-# submit job and check for failures
-submit_with_check() {
-    local jobid
-    jobid=$(eval "$@")
-    if [[ $? -ne 0 || -z "$jobid" ]]; then
-        echo "Failed to submit job: $*" >&2
-        exit 1
+source "${PACKAGEROOT}/utils/atparse.bash"
+if [ ! -d "$DATAROOT/logs" ]; then
+    mkdir -p "${DATAROOT}/logs"
+fi
+cd "${DATAROOT}"
+
+echo "PACKAGEROOT=${PACKAGEROOT},DATAROOT=${DATAROOT},ENVMODE=${ENVMODE}"
+
+# =========================================
+# Render job scripts from templates
+# =========================================
+
+render_job() {
+    local template=$1
+    local output=$2
+
+    atparse < "${PACKAGEROOT}/jobs/${template}" > "${DATAROOT}/logs/${output}"
+    if grep -Fq '@[' "${DATAROOT}/logs/${output}"; then
+        echo "Unresolved template variable in ${template}" >&2
+        return 1
     fi
-    echo "$jobid"
+    bash -n "${DATAROOT}/logs/${output}"
 }
 
-source ./atparse.bash
-if [ ! -d "$DATAROOT/logs" ]; then
-    mkdir -p $DATAROOT/logs
-fi
-cd $DATAROOT
+render_job job-get-ics.sh job-get-ics.sh
+render_job job-get-bcs.sh job-get-bcs.sh
+render_job job-get-obs.sh job-get-obs.sh
+render_job job-make-ics.sh job-make-ics.sh
+render_job job-make-bcs.sh job-make-bcs.sh
+render_job job-make-obs.sh job-make-obs.sh
+render_job job-fcst.sh job-fcst.sh
+render_job job-plot.sh job-plot.sh
+render_job job-plot.sh job-plot-pmm.sh
+render_job job-compute-pmm.sh job-compute-pmm.sh
+render_job job-cleanup.sh job-cleanup.sh
 
-echo "PACKAGEROOT=$PACKAGEROOT,DATAROOT=$DATAROOT"
+# =========================================
+# Submit jobs in order, with dependencies
+# =========================================
 
-atparse < $PACKAGEROOT/jobs/job-get-ics.sh > $DATAROOT/logs/job-get-ics.sh
-jobid1=$(submit_with_check sbatch --parsable $DATAROOT/logs/job-get-ics.sh)
-echo "Submitted job: $jobid1"
+# Submit through Slurm or execute the rendered script locally.
+submit_with_check() {
+    local arg
+    local array_spec=
+    local array_start
+    local array_end
+    local jobid
+    local job_script
+    local task_index
 
-atparse < $PACKAGEROOT/jobs/job-get-bcs.sh > $DATAROOT/logs/job-get-bcs.sh
-jobid2=$(submit_with_check sbatch --parsable $DATAROOT/logs/job-get-bcs.sh)
-echo "Submitted job: $jobid2"
+    if ! command -v sbatch >/dev/null 2>&1; then
+        job_script=${!#}
+        if [[ ! -r "${job_script}" ]]; then
+            echo "Cannot read rendered job script: ${job_script}" >&2
+            return 1
+        fi
+
+        for arg in "$@"; do
+            case "${arg}" in
+                --array=*) array_spec=${arg#--array=} ;;
+            esac
+        done
+
+        if [[ -n "${array_spec}" ]]; then
+            if [[ ! "${array_spec}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+                echo "Unsupported local array range: ${array_spec}" >&2
+                return 1
+            fi
+            array_start=${BASH_REMATCH[1]}
+            array_end=${BASH_REMATCH[2]}
+            for ((task_index = array_start; task_index <= array_end; task_index++)); do
+                echo "Running ${job_script} locally with task index ${task_index}" >&2
+                SLURM_ARRAY_TASK_ID=${task_index} bash "${job_script}" >&2 || return 1
+            done
+        else
+            echo "Running ${job_script} locally" >&2
+            bash "${job_script}" >&2 || return 1
+        fi
+
+        echo "local-${BASHPID}"
+        return 0
+    fi
+
+    if ! jobid=$("$@"); then
+        echo "Failed to submit job: $*" >&2
+        return 1
+    fi
+
+    if [[ -z "${jobid}" ]]; then
+        echo "Failed to submit job: $*" >&2
+        return 1
+    fi
+    echo "${jobid}"
+}
+
+report_job_result() {
+    local description=$1
+    local jobid=$2
+
+    if [[ "${jobid}" == local-* ]]; then
+        echo "Completed ${description} locally (${jobid})"
+    else
+        echo "Submitted ${description}: ${jobid}"
+    fi
+}
+
+jobid1=$(submit_with_check sbatch --parsable "${DATAROOT}/logs/job-get-ics.sh")
+report_job_result "initial-condition download" "${jobid1}"
+
+jobid2=$(submit_with_check sbatch --parsable "${DATAROOT}/logs/job-get-bcs.sh")
+report_job_result "boundary-condition download" "${jobid2}"
 
 if [ "$RUNDA" == "YES" ]; then
-    atparse < $PACKAGEROOT/jobs/job-get-obs.sh > $DATAROOT/logs/job-get-obs.sh
-    jobid_obs_get=$(submit_with_check sbatch --parsable $DATAROOT/logs/job-get-obs.sh)
-    echo "Submitted observation download job: $jobid_obs_get"
+    jobid_obs_get=$(submit_with_check sbatch --parsable "${DATAROOT}/logs/job-get-obs.sh")
+    report_job_result "observation download" "${jobid_obs_get}"
 fi
 
-atparse < $PACKAGEROOT/jobs/job-make-ics.sh > $DATAROOT/logs/job-make-ics.sh
-jobid3=$(submit_with_check sbatch --dependency=afterok:$jobid1 --parsable $DATAROOT/logs/job-make-ics.sh)
-echo "Submitted job: $jobid3"
+jobid3=$(submit_with_check sbatch --dependency=afterok:$jobid1 --parsable "${DATAROOT}/logs/job-make-ics.sh")
+report_job_result "initial-condition preparation" "${jobid3}"
 
-atparse < $PACKAGEROOT/jobs/job-make-bcs.sh > $DATAROOT/logs/job-make-bcs.sh
-jobid4=$(submit_with_check sbatch --dependency=afterok:$jobid2 --parsable $DATAROOT/logs/job-make-bcs.sh)
-echo "Submitted job: $jobid4"
+jobid4=$(submit_with_check sbatch --dependency=afterok:$jobid2 --parsable "${DATAROOT}/logs/job-make-bcs.sh")
+report_job_result "boundary-condition preparation" "${jobid4}"
 
 forecast_dependencies="$jobid3:$jobid4"
 if [ "$RUNDA" == "YES" ]; then
-    atparse < $PACKAGEROOT/jobs/job-make-obs.sh > $DATAROOT/logs/job-make-obs.sh
-    jobid_obs_make=$(submit_with_check sbatch --dependency=afterok:$jobid1:$jobid_obs_get --parsable $DATAROOT/logs/job-make-obs.sh)
-    echo "Submitted observation preparation job: $jobid_obs_make"
+    jobid_obs_make=$(submit_with_check sbatch --dependency=afterok:$jobid1:$jobid_obs_get --parsable "${DATAROOT}/logs/job-make-obs.sh")
+    report_job_result "observation preparation" "${jobid_obs_make}"
     forecast_dependencies="$forecast_dependencies:$jobid_obs_make"
 fi
 
 # submit forecasts as a job array over GPU slots; member range computed in job-fcst.sh
-atparse < $PACKAGEROOT/jobs/job-fcst.sh > $DATAROOT/logs/job-fcst.sh
-jobid5=$(submit_with_check sbatch --dependency=afterok:$forecast_dependencies --array=0-$((N_GPUS-1)) --wait-all-nodes=1 ${FCST_RESERVATION} --parsable $DATAROOT/logs/job-fcst.sh)
-echo "Submitted forecast job array: $jobid5"
+jobid5=$(submit_with_check sbatch --dependency=afterok:$forecast_dependencies --array=0-$((N_GPUS-1)) --wait-all-nodes=1 ${FCST_RESERVATION} --parsable "${DATAROOT}/logs/job-fcst.sh")
+report_job_result "forecast array" "${jobid5}"
 last_jobid=$jobid5
 
 # submit plots as job array
 if [ "$RUNPLOT" == "YES" ]; then
-    atparse < $PACKAGEROOT/jobs/job-plot.sh > $DATAROOT/logs/job-plot.sh
-    jobid6=$(submit_with_check sbatch --dependency=afterok:$jobid5 --array=0-$((N_GPUS-1)) --wait-all-nodes=1 --parsable $DATAROOT/logs/job-plot.sh)
-    echo "Submitted plot job array: $jobid6"
+    jobid6=$(submit_with_check sbatch --dependency=afterok:$jobid5 --array=0-$((N_GPUS-1)) --wait-all-nodes=1 --parsable "${DATAROOT}/logs/job-plot.sh")
+    report_job_result "member-plot array" "${jobid6}"
     last_jobid=$jobid6
 fi
 
 # ensemble PMM
 if [ $N_ENSEMBLES -ge 2 ]; then
-    atparse < $PACKAGEROOT/jobs/job-compute-pmm.sh > $DATAROOT/logs/job-compute-pmm.sh
-    jobid7=$(submit_with_check sbatch --dependency=after:$jobid5 --parsable $DATAROOT/logs/job-compute-pmm.sh)
-    echo "Submitted job: $jobid7"
+    jobid7=$(submit_with_check sbatch --dependency=after:$jobid5 --parsable "${DATAROOT}/logs/job-compute-pmm.sh")
+    report_job_result "ensemble processing" "${jobid7}"
     last_jobid=$jobid7
 
     if [ "$RUNPLOT" == "YES" ]; then
-        atparse < $PACKAGEROOT/jobs/job-plot.sh > $DATAROOT/logs/job-plot-pmm.sh
-        jobid8=$(submit_with_check sbatch --dependency=afterok:$jobid7 --parsable $DATAROOT/logs/job-plot-pmm.sh)
-        echo "Submitted job: $jobid8"
+        jobid8=$(submit_with_check sbatch --dependency=afterok:$jobid7 --parsable "${DATAROOT}/logs/job-plot-pmm.sh")
+        report_job_result "ensemble plotting" "${jobid8}"
         last_jobid=$jobid8
     fi
 fi
 
 # submit cleanup job to run after all jobs complete
 if [ "$RUNCLEANUP" == "YES" ]; then
-    atparse < $PACKAGEROOT/jobs/job-cleanup.sh > $DATAROOT/logs/job-cleanup.sh
-    jobid_cleanup=$(submit_with_check sbatch --dependency=afterany:$last_jobid --parsable $DATAROOT/logs/job-cleanup.sh)
-    echo "Submitted cleanup job: $jobid_cleanup (depends on job $last_jobid)"
+    jobid_cleanup=$(submit_with_check sbatch --dependency=afterany:$last_jobid --parsable "${DATAROOT}/logs/job-cleanup.sh")
+    report_job_result "cleanup" "${jobid_cleanup}"
 fi
 

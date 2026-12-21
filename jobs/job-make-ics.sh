@@ -9,20 +9,13 @@
 #SBATCH --time=@[MAKE_ICS_WALLTIME]
 #SBATCH --deadline=@[DEADLINE]
 
-# set vars
+set -eo pipefail
+
 INIT_TIME="@[INIT_TIME]"
-PACKAGEROOT=@[PACKAGEROOT]
-DATAROOT=@[DATAROOT]
+PACKAGEROOT="@[PACKAGEROOT]"
+DATAROOT="@[DATAROOT]"
 RUNDA="@[RUNDA]"
+ENVMODE="@[ENVMODE]"
 
-# conda
-source ${PACKAGEROOT}/etc/env.sh
-
-# job
-MAKE_ICS_ARGS=()
-if [ "$RUNDA" == "YES" ]; then
-	MAKE_ICS_ARGS+=(--forecast-background)
-fi
-
-echo "In make_ics, init_time=${INIT_TIME}, run_da=${RUNDA}"
-python3 ${PACKAGEROOT}/src/make_ics.py ${PACKAGEROOT}/net-diffusion/normalize-stats.nc ${INIT_TIME} --base_dir ${DATAROOT} --output_dir ${DATAROOT} "${MAKE_ICS_ARGS[@]}"
+source "${PACKAGEROOT}/etc/env.sh"
+bash "${PACKAGEROOT}/scripts/make-ics.sh" "${INIT_TIME}" "${PACKAGEROOT}" "${DATAROOT}" "${RUNDA}"

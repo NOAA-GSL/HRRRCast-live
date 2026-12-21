@@ -9,14 +9,12 @@
 #SBATCH --time=@[GET_OBS_WALLTIME]
 #SBATCH --deadline=@[DEADLINE]
 
-# set vars
+set -eo pipefail
+
 INIT_TIME="@[INIT_TIME]"
 PACKAGEROOT="@[PACKAGEROOT]"
 DATAROOT="@[DATAROOT]"
+ENVMODE="@[ENVMODE]"
 
-# conda
-source ${PACKAGEROOT}/etc/env.sh
-
-# job
-echo "In get_obs, init_time=${INIT_TIME}"
-python3 ${PACKAGEROOT}/src/get_obs.py ${INIT_TIME} --base_dir ${DATAROOT}
+source "${PACKAGEROOT}/etc/env.sh"
+bash "${PACKAGEROOT}/scripts/get-obs.sh" "${INIT_TIME}" "${PACKAGEROOT}" "${DATAROOT}"

@@ -23,6 +23,7 @@ dependencies:
   - pygrib
   - tensorflow==2.15.0
   - eccodes
+  - wgrib2
   - cf-units
   - grib2io
   - scikit-image

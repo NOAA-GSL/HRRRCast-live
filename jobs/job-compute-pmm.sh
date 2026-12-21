@@ -10,27 +10,21 @@
 #SBATCH --deadline=@[DEADLINE]
 #SBATCH --mem=128G
 
-# load wgrib2 modules
-module use /contrib/spack-stack/spack-stack-1.9.1/envs/ue-oneapi-2024.2.1/install/modulefiles/Core/
-module load stack-oneapi
-module load wgrib2
+set -eo pipefail
 
-# set vars
 INIT_TIME="@[INIT_TIME]"
-PACKAGEROOT=@[PACKAGEROOT]
-DATAROOT=@[DATAROOT]
+PACKAGEROOT="@[PACKAGEROOT]"
+DATAROOT="@[DATAROOT]"
 LEAD_HOUR=@[LEAD_HOUR]
 N_ENSEMBLES=@[N_ENSEMBLES]
+ENVMODE="@[ENVMODE]"
 
 export PMM_POLL_SECONDS=@[PMM_POLL_SECONDS]
 export PMM_MIN_AGE_SECONDS=@[PMM_MIN_AGE_SECONDS]
 export PMM_TIMEOUT_SECONDS=@[PMM_TIMEOUT_SECONDS]
-export NETCDF2GRIB_SECTION3=@[NETCDF2GRIB_SECTION3]
-export WGRIB2=@[WGRIB2]
+export NETCDF2GRIB_SECTION3="@[NETCDF2GRIB_SECTION3]"
+export WGRIB2="@[WGRIB2]"
 
-# conda
-source ${PACKAGEROOT}/etc/env.sh
-
-# job
-echo "In compute_pmm, init_time=${INIT_TIME}, lead_hour=${LEAD_HOUR}, n_ensembles=${N_ENSEMBLES}"
-python ${PACKAGEROOT}/src/compute_pmm.py ${INIT_TIME} ${LEAD_HOUR} --forecast_dir ${DATAROOT} --output_dir ${DATAROOT} --n_ensembles ${N_ENSEMBLES}
+source "${PACKAGEROOT}/etc/env.sh"
+hrrrcast_load_wgrib2
+bash "${PACKAGEROOT}/scripts/compute-pmm.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}" "${N_ENSEMBLES}"
