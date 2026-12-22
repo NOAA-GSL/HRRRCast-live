@@ -21,5 +21,5 @@ ENVMODE="@[ENVMODE]"
 
 source "${PACKAGEROOT}/etc/env.sh"
 TASK_INDEX=${SLURM_ARRAY_TASK_ID:-summary}
-bash "${PACKAGEROOT}/scripts/plot.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}" \
+exec "${PACKAGEROOT}/scripts/plot.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}" \
     "${N_ENSEMBLES}" "${N_GPUS}" "${TASK_INDEX}"

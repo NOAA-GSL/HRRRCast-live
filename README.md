@@ -148,6 +148,13 @@ dependency graph to Slurm. Forecast and member plotting use arrays from `0`
 through `N_GPUS - 1`; the portable scripts divide ensemble members among those
 slots.
 
+To render and validate all job scripts without submitting or executing them,
+set `RENDER_ONLY=YES`:
+
+```bash
+RENDER_ONLY=YES ./submit_all.sh 2024-05-06T23 6 1 1
+```
+
 When `sbatch` is unavailable, the same command runs the rendered jobs locally
 with Bash in dependency order. Local execution is sequential: downloads,
 preparation, forecast task indices, plots, ensemble processing, and cleanup run
@@ -221,6 +228,7 @@ The submission script and rendered jobs support these environment overrides:
 | `RUNPLOT` | Render and run plots: `YES` or `NO` | `YES` |
 | `RUNCLEANUP` | Remove intermediate files after the workflow: `YES` or `NO` | `NO` |
 | `RUNDA` | Download, prepare, and assimilate observations: `YES` or `NO` | `NO` |
+| `RENDER_ONLY` | Render and validate jobs without submitting or executing them | `NO` |
 
 The job templates in `jobs/` contain Ursa-oriented partitions and resource
 requests. Before submitting on another Slurm cluster, update their `#SBATCH`

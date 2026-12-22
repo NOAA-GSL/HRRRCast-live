@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
-hrrrcast_require_args 8 "$0 INIT_TIME LEAD_HOUR PACKAGEROOT DATAROOT N_ENSEMBLES N_WORKERS TASK_INDEX RUN_DA" "$#"
-
 INIT_TIME=$1
 LEAD_HOUR=$2
 PACKAGEROOT=$3
@@ -12,6 +9,9 @@ N_ENSEMBLES=$5
 N_WORKERS=$6
 TASK_INDEX=$7
 RUN_DA=$8
+
+source "$PACKAGEROOT/scripts/common.sh"
+hrrrcast_require_args 8 "$0 INIT_TIME LEAD_HOUR PACKAGEROOT DATAROOT N_ENSEMBLES N_WORKERS TASK_INDEX RUN_DA" "$#"
 
 if MEMBER_RANGE=$(hrrrcast_member_range "${TASK_INDEX}" "${N_ENSEMBLES}" "${N_WORKERS}"); then
     :
@@ -30,6 +30,6 @@ if [[ "${RUN_DA}" == "YES" ]]; then
 fi
 
 echo "In forecast, init_time=${INIT_TIME}, lead_hour=${LEAD_HOUR}, task_index=${TASK_INDEX}, member_range=${MEMBER_RANGE}, base_dir=${DATAROOT}, run_da=${RUN_DA}"
-python3 "${PACKAGEROOT}/src/fcst.py" "${PACKAGEROOT}/net-diffusion/model.keras" "${INIT_TIME}" "${LEAD_HOUR}" \
+python "${PACKAGEROOT}/src/fcst.py" "${PACKAGEROOT}/net-diffusion/model.keras" "${INIT_TIME}" "${LEAD_HOUR}" \
     --num_members "${N_ENSEMBLES}" --members "${MEMBER_RANGE}" --base_dir "${DATAROOT}" --output_dir "${DATAROOT}" \
     "${args[@]}"

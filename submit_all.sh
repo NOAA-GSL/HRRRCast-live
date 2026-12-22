@@ -34,6 +34,7 @@ DATAROOT=${DATAROOT:-${PACKAGEROOT}}
 RUNPLOT=${RUNPLOT:-"YES"}
 RUNCLEANUP=${RUNCLEANUP:-"NO"}
 RUNDA=${RUNDA:-"NO"}
+RENDER_ONLY=${RENDER_ONLY:-"NO"}
 
 if [[ -z "${ENVMODE:-}" ]]; then
     if command -v sbatch >/dev/null 2>&1; then
@@ -139,6 +140,11 @@ render_job job-plot.sh job-plot.sh
 render_job job-plot.sh job-plot-pmm.sh
 render_job job-compute-pmm.sh job-compute-pmm.sh
 render_job job-cleanup.sh job-cleanup.sh
+
+if [[ "${RENDER_ONLY}" == "YES" ]]; then
+    echo "Rendered and validated job scripts under ${DATAROOT}/logs; no jobs submitted."
+    exit 0
+fi
 
 # =========================================
 # Submit jobs in order, with dependencies

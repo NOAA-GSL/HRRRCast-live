@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
-hrrrcast_require_args 2 "$0 INIT_TIME DATAROOT" "$#"
-
 INIT_TIME=$1
-DATAROOT=$2
+PACKAGEROOT=$2
+DATAROOT=$3
+
+source "$PACKAGEROOT/scripts/common.sh"
+hrrrcast_require_args 3 "$0 INIT_TIME PACKAGEROOT DATAROOT" "$#"
 PRESERVE_PATTERN=${PRESERVE_PATTERN:-hrrrcast.*.pgrb2*}
 YYYYMMDD=$(cut -dT -f1 <<<"${INIT_TIME}" | tr -d '-')
 HH=$(cut -dT -f2 <<<"${INIT_TIME}")

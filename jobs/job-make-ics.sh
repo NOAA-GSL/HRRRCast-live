@@ -18,4 +18,4 @@ RUNDA="@[RUNDA]"
 ENVMODE="@[ENVMODE]"
 
 source "${PACKAGEROOT}/etc/env.sh"
-bash "${PACKAGEROOT}/scripts/make-ics.sh" "${INIT_TIME}" "${PACKAGEROOT}" "${DATAROOT}" "${RUNDA}"
+exec "${PACKAGEROOT}/scripts/make-ics.sh" "${INIT_TIME}" "${PACKAGEROOT}" "${DATAROOT}" "${RUNDA}"

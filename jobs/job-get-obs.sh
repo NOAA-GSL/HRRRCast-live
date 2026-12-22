@@ -17,4 +17,4 @@ DATAROOT="@[DATAROOT]"
 ENVMODE="@[ENVMODE]"
 
 source "${PACKAGEROOT}/etc/env.sh"
-bash "${PACKAGEROOT}/scripts/get-obs.sh" "${INIT_TIME}" "${PACKAGEROOT}" "${DATAROOT}"
+exec "${PACKAGEROOT}/scripts/get-obs.sh" "${INIT_TIME}" "${PACKAGEROOT}" "${DATAROOT}"

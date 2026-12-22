@@ -15,4 +15,4 @@ INIT_TIME="@[INIT_TIME]"
 DATAROOT="@[DATAROOT]"
 PACKAGEROOT="@[PACKAGEROOT]"
 
-bash "${PACKAGEROOT}/scripts/cleanup.sh" "${INIT_TIME}" "${DATAROOT}"
+exec "${PACKAGEROOT}/scripts/cleanup.sh" "${INIT_TIME}" "${PACKAGEROOT}" "${DATAROOT}"

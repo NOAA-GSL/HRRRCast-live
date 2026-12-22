@@ -27,4 +27,4 @@ export WGRIB2="@[WGRIB2]"
 
 source "${PACKAGEROOT}/etc/env.sh"
 hrrrcast_load_wgrib2
-bash "${PACKAGEROOT}/scripts/compute-pmm.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}" "${N_ENSEMBLES}"
+exec "${PACKAGEROOT}/scripts/compute-pmm.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}" "${N_ENSEMBLES}"

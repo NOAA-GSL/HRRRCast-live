@@ -29,5 +29,5 @@ export WGRIB2="@[WGRIB2]"
 source "${PACKAGEROOT}/etc/env.sh"
 hrrrcast_load_wgrib2
 TASK_INDEX=${SLURM_ARRAY_TASK_ID:-0}
-bash "${PACKAGEROOT}/scripts/forecast.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}" \
+exec "${PACKAGEROOT}/scripts/forecast.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}" \
     "${N_ENSEMBLES}" "${N_GPUS}" "${TASK_INDEX}" "${RUNDA}"

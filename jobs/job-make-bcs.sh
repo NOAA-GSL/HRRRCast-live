@@ -18,4 +18,4 @@ DATAROOT="@[DATAROOT]"
 ENVMODE="@[ENVMODE]"
 
 source "${PACKAGEROOT}/etc/env.sh"
-bash "${PACKAGEROOT}/scripts/make-bcs.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}"
+exec "${PACKAGEROOT}/scripts/make-bcs.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}"
