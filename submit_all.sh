@@ -28,8 +28,9 @@ echo "Initialization time: ${INIT_TIME}"
 echo "Lead hour: ${LEAD_HOUR}; ensemble members: ${N_ENSEMBLES}; GPU slots: ${N_GPUS}"
 
 # other environment variables
-PACKAGEROOT=${PACKAGEROOT:-$(pwd)}
-DATAROOT=${DATAROOT:-$(pwd)}
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+PACKAGEROOT=${PACKAGEROOT:-${SCRIPT_DIR}}
+DATAROOT=${DATAROOT:-${PACKAGEROOT}}
 RUNPLOT=${RUNPLOT:-"YES"}
 RUNCLEANUP=${RUNCLEANUP:-"NO"}
 RUNDA=${RUNDA:-"NO"}
@@ -51,7 +52,7 @@ if [ -n "$FCST_RESERVATION" ]; then
 fi
 
 # set wall clock time limits
-if [[ "$CYCLE_HOUR" =~ ^(00|06|12|18)$ ]]; then
+if [[ "$LEAD_HOUR" > 18 ]]; then
     FCST_WALLTIME="02:20:00"
     PMM_WALLTIME="02:35:00"
     GET_BCS_WALLTIME="00:30:00"

@@ -9,8 +9,8 @@ pipeline. Run commands from the repository root unless stated otherwise.
 
 - [Requirements](#requirements)
 - [Installation](#installation)
-- [Run with Slurm](#run-with-slurm)
-- [Run without Slurm](#run-without-slurm)
+- [Run the workflow](#run-the-workflow)
+- [Near-real-time launchers](#near-real-time-launchers)
 - [Optional runtime configuration](#optional-runtime-configuration)
 - [Data assimilation](#data-assimilation)
 - [Pipeline stages](#pipeline-stages)
@@ -99,7 +99,7 @@ After `environment.yaml` changes, update rather than recreate the environment:
 conda env update -n hrrrcast -f environment.yaml --prune
 ```
 
-## Run with Slurm
+## Run the workflow
 
 The main entry point is:
 
@@ -117,8 +117,8 @@ The main entry point is:
 The environment variables `N_ENSEMBLES` and `N_GPUS` take precedence over their
 corresponding positional arguments. For a reproducible fixed or historical run,
 provide `INIT_TIME` and `LEAD_HOUR`, and either unset `N_ENSEMBLES` and
-`N_GPUS` or set them to the intended counts. Run the command from the repository
-root unless setting the `PACKAGEROOT` environment variable.
+`N_GPUS` or set them to the intended counts. The script resolves the repository
+root from its own location, so it can be invoked from any working directory.
 
 Example: run a 6-hour, 10-member forecast using two GPU slots:
 
@@ -143,33 +143,56 @@ DATAROOT=/path/to/hrrrcast-data ./submit_all.sh 2024-05-06T23 6 10 2
 
 Before submitting anything, `submit_all.sh` renders every job under
 `DATAROOT/logs/`, checks for unresolved template variables, and validates each
-script with `bash -n`. It then submits the complete dependency graph with
-`sbatch`. Forecast and member plotting use arrays from `0` through
-`N_GPUS - 1`; the portable scripts divide ensemble members among those slots.
+script with `bash -n`. When `sbatch` is available, it submits the complete
+dependency graph to Slurm. Forecast and member plotting use arrays from `0`
+through `N_GPUS - 1`; the portable scripts divide ensemble members among those
+slots.
+
+When `sbatch` is unavailable, the same command runs the rendered jobs locally
+with Bash in dependency order. Local execution is sequential: downloads,
+preparation, forecast task indices, plots, ensemble processing, and cleanup run
+one at a time. For multiple GPU slots, every task index from `0` through
+`N_GPUS - 1` runs in sequence, avoiding multiple GPU processes on the same
+workstation. The rendered wrappers remain under `DATAROOT/logs/`; their
+`#SBATCH` lines are comments when invoked by Bash.
 
 For two or more members, the workflow also computes ensemble mean, spread, and
 probability products. Set `RUNPLOT=NO` to skip all plots. Set `RUNCLEANUP=YES`
 with care: cleanup deletes intermediate products under the initialization
 cycle directory and preserves only files matching `hrrrcast.*.pgrb2*`.
 
-## Run without Slurm
+## Near-real-time launchers
 
-When `sbatch` is unavailable, `submit_all.sh` still renders and validates all
-job scripts and then runs them locally with Bash in dependency order. No
-additional commands are required.
+Two convenience scripts run the workflow without fixed initialization or lead
+arguments. Each invocation selects the UTC cycle `CYCLE_LAG_HOURS` before the
+current time (four hours by default), then runs synoptic cycles to 48 hours and
+other cycles to 18 hours:
 
-Run a one-member, one-GPU-slot workflow:
+- `realtime_generic.sh` is the portable launcher. It defaults to one ensemble
+  member, one GPU slot, plotting enabled, and cleanup enabled. Run it from the
+  repository root, or set `PACKAGEROOT` when invoking it from elsewhere.
+- `realtime_ursa.sh` contains the operational Ursa defaults: 18 ensemble
+  members, three GPU slots, separate package and data roots, Ursa account/QoS/
+  reservation settings, plotting disabled, and cleanup enabled. Review its
+  site-specific path and Slurm defaults before installing it in cron.
+
+Run the generic configuration manually with:
 
 ```bash
-./submit_all.sh 2024-05-06T23 6 1 1
+./realtime_generic.sh
 ```
 
-Local execution is sequential: downloads, preparation, forecast task indices,
-plots, ensemble processing, and cleanup run one at a time. For multiple GPU
-slots, the script executes every task index from `0` through `N_GPUS - 1` in
-sequence. This preserves the dependency graph and avoids launching multiple
-GPU processes on the same workstation. The rendered wrappers remain available
-under `DATAROOT/logs/`; their `#SBATCH` lines are comments when invoked by Bash.
+Both launchers accept environment overrides such as `CYCLE_LAG_HOURS`,
+`N_ENSEMBLES`, `N_GPUS`, `PACKAGEROOT`, `DATAROOT`, `RUNPLOT`, `RUNCLEANUP`,
+and `RUNDA`. For example:
+
+```bash
+N_ENSEMBLES=4 N_GPUS=2 RUNPLOT=NO ./realtime_generic.sh
+```
+
+When scheduling either launcher, allow enough time between invocations to
+avoid overlapping runs for the same cycle and direct cron output to a log so
+submission failures are retained.
 
 ## Optional runtime configuration
 
@@ -193,8 +216,8 @@ The submission script and rendered jobs support these environment overrides:
 | `CYCLE_LAG_HOURS` | Select a default UTC initialization cycle this many hours ago | `4` |
 | `N_ENSEMBLES` | Override the positional ensemble-member count | Positional argument or `1` |
 | `N_GPUS` | Override the positional forecast/plot slot count | Positional argument or `1` |
-| `PACKAGEROOT` | Repository root | Current directory |
-| `DATAROOT` | Download, intermediate, output, and log root | Current directory |
+| `PACKAGEROOT` | Repository root | Directory containing `submit_all.sh` |
+| `DATAROOT` | Download, intermediate, output, and log root | Value of `PACKAGEROOT` |
 | `RUNPLOT` | Render and run plots: `YES` or `NO` | `YES` |
 | `RUNCLEANUP` | Remove intermediate files after the workflow: `YES` or `NO` | `NO` |
 | `RUNDA` | Download, prepare, and assimilate observations: `YES` or `NO` | `NO` |
