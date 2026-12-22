@@ -104,24 +104,21 @@ conda env update -n hrrrcast -f environment.yaml --prune
 The main entry point is:
 
 ```bash
-./submit_all.sh INIT_TIME LEAD_HOUR N_ENSEMBLES N_GPUS [PACKAGEROOT] [DATAROOT] [RUNPLOT] [RUNCLEANUP] [RUNDA]
+./submit_all.sh [INIT_TIME [LEAD_HOUR [N_ENSEMBLES [N_GPUS]]]]
 ```
 
 | Argument | Meaning | Default |
 |---|---|---|
-| `INIT_TIME` | Initialization time in `YYYY-MM-DDTHH` format | `2024-05-16T23` |
-| `LEAD_HOUR` | Final forecast lead hour | `18` |
+| `INIT_TIME` | Initialization time in `YYYY-MM-DDTHH` format | Current UTC time minus `CYCLE_LAG_HOURS` |
+| `LEAD_HOUR` | Final forecast lead hour | `48` for synoptic cycles; otherwise `18` |
 | `N_ENSEMBLES` | Number of forecast members | `1` |
 | `N_GPUS` | Number of forecast/plot array slots | `1` |
-| `PACKAGEROOT` | Repository root | Current directory |
-| `DATAROOT` | Download, intermediate, output, and log root | Current directory |
-| `RUNPLOT` | Render and run plots: `YES` or `NO` | `YES` |
-| `RUNCLEANUP` | Remove intermediate files after the workflow: `YES` or `NO` | `NO` |
-| `RUNDA` | Download, prepare, and assimilate observations: `YES` or `NO` | `NO` |
 
-Although defaults exist, explicitly supply the first four arguments for
-reproducible runs. Run the command from the repository root when omitting
-`PACKAGEROOT`.
+The environment variables `N_ENSEMBLES` and `N_GPUS` take precedence over their
+corresponding positional arguments. For a reproducible fixed or historical run,
+provide `INIT_TIME` and `LEAD_HOUR`, and either unset `N_ENSEMBLES` and
+`N_GPUS` or set them to the intended counts. Run the command from the repository
+root unless setting the `PACKAGEROOT` environment variable.
 
 Example: run a 6-hour, 10-member forecast using two GPU slots:
 
@@ -129,10 +126,19 @@ Example: run a 6-hour, 10-member forecast using two GPU slots:
 ./submit_all.sh 2024-05-06T23 6 10 2
 ```
 
+When `INIT_TIME` is omitted, the workflow selects the UTC cycle
+the configured number of `CYCLE_LAG_HOURS` before the current time; the lag
+defaults to four hours. When `LEAD_HOUR` is also omitted, synoptic cycles (`00`,
+`06`, `12`, and `18`) run to 48 hours and all other cycles run to 18 hours:
+
+```bash
+N_ENSEMBLES=18 N_GPUS=3 ./submit_all.sh
+```
+
 To keep data outside the source tree:
 
 ```bash
-./submit_all.sh 2024-05-06T23 6 10 2 "$(pwd)" /path/to/hrrrcast-data YES NO NO
+DATAROOT=/path/to/hrrrcast-data ./submit_all.sh 2024-05-06T23 6 10 2
 ```
 
 Before submitting anything, `submit_all.sh` renders every job under
@@ -172,7 +178,7 @@ defaults select `URSA` when `sbatch` is available and `GENERIC` otherwise, find
 the `hrrrcast` Conda environment, and use `wgrib2` from `PATH`. If one of those
 assumptions is wrong, the resulting error identifies the setting to override.
 
-Every rendered job sources `etc/env.sh`. The available overrides are:
+The submission script and rendered jobs support these environment overrides:
 
 | Variable | Purpose | Default |
 |---|---|---|
@@ -184,6 +190,14 @@ Every rendered job sources `etc/env.sh`. The available overrides are:
 | `FCST_ACCNR` | Slurm account for forecast jobs | Value of `ACCNR` |
 | `FCST_QOS` | Forecast Slurm QoS | `gpuwf` |
 | `FCST_RESERVATION` | Optional forecast reservation | Empty |
+| `CYCLE_LAG_HOURS` | Select a default UTC initialization cycle this many hours ago | `4` |
+| `N_ENSEMBLES` | Override the positional ensemble-member count | Positional argument or `1` |
+| `N_GPUS` | Override the positional forecast/plot slot count | Positional argument or `1` |
+| `PACKAGEROOT` | Repository root | Current directory |
+| `DATAROOT` | Download, intermediate, output, and log root | Current directory |
+| `RUNPLOT` | Render and run plots: `YES` or `NO` | `YES` |
+| `RUNCLEANUP` | Remove intermediate files after the workflow: `YES` or `NO` | `NO` |
+| `RUNDA` | Download, prepare, and assimilate observations: `YES` or `NO` | `NO` |
 
 The job templates in `jobs/` contain Ursa-oriented partitions and resource
 requests. Before submitting on another Slurm cluster, update their `#SBATCH`
@@ -192,12 +206,11 @@ commands are kept separately in `scripts/` and contain no scheduler directives.
 
 ## Data assimilation
 
-Set the ninth positional argument to `YES` to enable observation download,
+Set the `RUNDA` environment variable to `YES` to enable observation download,
 preparation, and score-based data assimilation:
 
 ```bash
-./submit_all.sh 2024-05-06T23 6 1 1 \
-  "$(pwd)" /path/to/hrrrcast-data YES NO YES
+RUNDA=YES ./submit_all.sh 2024-05-06T23 6 1 1
 ```
 
 This additionally runs:
@@ -215,19 +228,19 @@ manual commands.
 
 ## Pipeline stages
 
-| Stage | Rendered job | Portable task | Main program | Dependency |
-|---|---|---|---|---|
-| Download HRRR initial conditions | `job-get-ics.sh` | `scripts/get-ics.sh` | `src/get_ics.py` | None |
-| Download GFS boundary conditions | `job-get-bcs.sh` | `scripts/get-bcs.sh` | `src/get_bcs.py` | None |
-| Download observations (optional) | `job-get-obs.sh` | `scripts/get-obs.sh` | `src/get_obs.py` | None |
-| Prepare initial conditions | `job-make-ics.sh` | `scripts/make-ics.sh` | `src/make_ics.py` | HRRR download succeeds |
-| Prepare boundary conditions | `job-make-bcs.sh` | `scripts/make-bcs.sh` | `src/make_bcs.py` | GFS download succeeds |
-| Prepare observations (optional) | `job-make-obs.sh` | `scripts/make-obs.sh` | `src/make_obs.py` | HRRR and observation downloads succeed |
-| Forecast | `job-fcst.sh` | `scripts/forecast.sh` | `src/fcst.py` | All enabled preparation jobs succeed |
-| Plot members (optional) | `job-plot.sh` | `scripts/plot.sh` | `src/plot.py` | Forecast array succeeds |
-| Compute ensemble products | `job-compute-pmm.sh` | `scripts/compute-pmm.sh` | `src/compute_pmm.py` | Forecast output becomes available |
-| Plot ensemble products (optional) | `job-plot-pmm.sh` | `scripts/plot.sh` | `src/plot.py` | Ensemble processing succeeds |
-| Cleanup (optional) | `job-cleanup.sh` | `scripts/cleanup.sh` | — | Final enabled downstream job finishes |
+| Stage | Main program | Dependency |
+|---|---|---|
+| Download HRRR initial conditions | `src/get_ics.py` | None |
+| Download GFS boundary conditions | `src/get_bcs.py` | None |
+| Download observations (optional) | `src/get_obs.py` | None |
+| Prepare initial conditions | `src/make_ics.py` | HRRR download succeeds |
+| Prepare boundary conditions | `src/make_bcs.py` | GFS download succeeds |
+| Prepare observations (optional) | `src/make_obs.py` | HRRR and observation downloads succeed |
+| Forecast | `src/fcst.py` | All enabled preparation jobs succeed |
+| Plot members (optional) | `src/plot.py` | Forecast array succeeds |
+| Compute ensemble products | `src/compute_pmm.py` | Forecast output becomes available |
+| Plot ensemble products (optional) | `src/plot.py` | Ensemble processing succeeds |
+| Cleanup (optional) | `scripts/cleanup.sh` | Final enabled downstream job finishes |
 
 The batch workflow accounts for GFS publication latency using a four-hour
 window. For recent initialization times it selects an older available GFS cycle;

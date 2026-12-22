@@ -2,16 +2,37 @@
 
 set -eo pipefail
 
-INIT_TIME=${1:-"2024-05-06T23"}
-LEAD_HOUR=${2:-18}
-N_ENSEMBLES=${3:-1}
-N_GPUS=${4:-1}
+# init time
+CYCLE_LAG_HOURS=${CYCLE_LAG_HOURS:-4}
+if [[ -n "${1:-}" ]]; then
+    INIT_TIME=$1
+else
+    INIT_TIME=$(date -u -d "${CYCLE_LAG_HOURS} hours ago" '+%Y-%m-%dT%H')
+fi
 
-PACKAGEROOT=${5:-`pwd`}
-DATAROOT=${6:-`pwd`}
-RUNPLOT=${7:-"YES"}
-RUNCLEANUP=${8:-"NO"}
-RUNDA=${9:-"NO"}
+# lead time
+CYCLE_HOUR=$(echo "$INIT_TIME" | grep -oP '\d{2}$')
+if [[ -n "${2:-}" ]]; then
+    LEAD_HOUR=$2
+elif [[ "$CYCLE_HOUR" =~ ^(00|06|12|18)$ ]]; then
+    LEAD_HOUR=48
+else
+    LEAD_HOUR=18 
+fi
+
+# number of ensembles and gpus
+N_ENSEMBLES=${N_ENSEMBLES:-${3:-1}}
+N_GPUS=${N_GPUS:-${4:-1}}
+
+echo "Initialization time: ${INIT_TIME}"
+echo "Lead hour: ${LEAD_HOUR}; ensemble members: ${N_ENSEMBLES}; GPU slots: ${N_GPUS}"
+
+# other environment variables
+PACKAGEROOT=${PACKAGEROOT:-$(pwd)}
+DATAROOT=${DATAROOT:-$(pwd)}
+RUNPLOT=${RUNPLOT:-"YES"}
+RUNCLEANUP=${RUNCLEANUP:-"NO"}
+RUNDA=${RUNDA:-"NO"}
 
 if [[ -z "${ENVMODE:-}" ]]; then
     if command -v sbatch >/dev/null 2>&1; then
@@ -30,8 +51,7 @@ if [ -n "$FCST_RESERVATION" ]; then
 fi
 
 # set wall clock time limits
-hr=$(echo "$INIT_TIME" | grep -oP '\d{2}$')
-if [[ "$hr" =~ ^(00|06|12|18)$ ]]; then
+if [[ "$CYCLE_HOUR" =~ ^(00|06|12|18)$ ]]; then
     FCST_WALLTIME="02:20:00"
     PMM_WALLTIME="02:35:00"
     GET_BCS_WALLTIME="00:30:00"
@@ -52,7 +72,7 @@ PLOT_WALLTIME="00:30:00"
 # set deadline only for near-realtime non-synoptic runs
 INIT_EPOCH=$(date -u -d "${INIT_TIME}:00:00 UTC" +"%s")
 NOW_EPOCH=$(date -u +"%s")
-if [[ "$hr" =~ ^(00|06|12|18)$ ]]; then
+if [[ "$CYCLE_HOUR" =~ ^(00|06|12|18)$ ]]; then
     DEADLINE="2100-01-01T00:00:00"
 elif (( NOW_EPOCH - INIT_EPOCH <= 6*3600 )); then
     DEADLINE=$(date -u -d "${INIT_TIME}:00:00 UTC +10 hours" +"%Y-%m-%dT%H:%M:%S")
