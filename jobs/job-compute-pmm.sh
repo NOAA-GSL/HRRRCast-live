@@ -26,5 +26,4 @@ export NETCDF2GRIB_SECTION3="@[NETCDF2GRIB_SECTION3]"
 export WGRIB2="@[WGRIB2]"
 
 source "${PACKAGEROOT}/etc/env.sh"
-hrrrcast_load_wgrib2
 exec "${PACKAGEROOT}/scripts/compute-pmm.sh" "${INIT_TIME}" "${LEAD_HOUR}" "${PACKAGEROOT}" "${DATAROOT}" "${N_ENSEMBLES}"

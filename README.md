@@ -216,16 +216,14 @@ submission failures are retained.
 ## Optional runtime configuration
 
 No environment variables are required for the usual configured run. The
-defaults select `URSA` when `sbatch` is available and `GENERIC` otherwise, find
-the `hrrrcast` Conda environment, and use `wgrib2` from `PATH`. If one of those
-assumptions is wrong, the resulting error identifies the setting to override.
+defaults select `URSA` when `sbatch` is available and `GENERIC` otherwise.
 
 The submission script and rendered jobs support these environment overrides:
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `ENVMODE` | Machine setup: `URSA`, `OPN`, or `GENERIC` | `URSA` when `sbatch` exists; otherwise `GENERIC` |
-| `HRRRCAST_CONDA_ROOT` | Conda installation root containing `etc/profile.d/conda.sh` | Site path for `URSA`/`OPN`; auto-discovery for `GENERIC` |
+| `ENVMODE` | Machine setup: `URSA` or `GENERIC` | `URSA` when `sbatch` exists; otherwise `GENERIC` |
+| `HRRRCAST_CONDA_ROOT` | Conda installation root containing `etc/profile.d/conda.sh` | Site path for `URSA`; auto-discovery for `GENERIC` |
 | `HRRRCAST_CONDA_ENV` | Conda environment name | `hrrrcast` |
 | `WGRIB2` | `wgrib2` command or executable path | `wgrib2` |
 | `ACCNR` | Slurm account for CPU jobs | `gsd-hpcs` |

@@ -7,9 +7,6 @@ ENVMODE=${ENVMODE^^}
 HRRRCAST_CONDA_ENV=${HRRRCAST_CONDA_ENV:-hrrrcast}
 
 case "${ENVMODE}" in
-	OPN)
-		HRRRCAST_CONDA_ROOT=${HRRRCAST_CONDA_ROOT:-/scratch3/NCEPDEV/nems/Linlin.Cui/miniforge3}
-		;;
 	URSA)
 		HRRRCAST_CONDA_ROOT=${HRRRCAST_CONDA_ROOT:-/scratch3/BMC/gsd-hpcs/Daniel.Abdi/miniconda3}
 		;;
@@ -17,7 +14,7 @@ case "${ENVMODE}" in
 		HRRRCAST_CONDA_ROOT=${HRRRCAST_CONDA_ROOT:-}
 		;;
 	*)
-		echo "Unsupported ENVMODE '${ENVMODE}'. Expected OPN, URSA, or GENERIC." >&2
+		echo "Unsupported ENVMODE '${ENVMODE}'. Expected URSA or GENERIC." >&2
 		return 2
 		;;
 esac
@@ -36,27 +33,5 @@ else
 	return 1
 fi
 
+export PYTHONNOUSERSITE=1
 conda activate "${HRRRCAST_CONDA_ENV}"
-
-# Load wgrib2 if needed
-hrrrcast_load_wgrib2() {
-	export WGRIB2=${WGRIB2:-wgrib2}
-	if command -v "${WGRIB2}" >/dev/null 2>&1; then
-		return 0
-	fi
-
-	case "${ENVMODE}" in
-		OPN|URSA)
-			module use /contrib/spack-stack/spack-stack-1.9.1/envs/ue-oneapi-2024.2.1/install/modulefiles/Core/
-			module load stack-oneapi
-			module load wgrib2
-			;;
-		GENERIC)
-			;;
-	esac
-
-	command -v "${WGRIB2}" >/dev/null 2>&1 || {
-		echo "${WGRIB2} is unavailable for ENVMODE=${ENVMODE}. Install wgrib2 or set WGRIB2 to its executable." >&2
-		return 1
-	}
-}
