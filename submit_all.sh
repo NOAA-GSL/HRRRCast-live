@@ -27,8 +27,11 @@ N_GPUS=${N_GPUS:-${4:-1}}
 echo "Initialization time: ${INIT_TIME}"
 echo "Lead hour: ${LEAD_HOUR}; ensemble members: ${N_ENSEMBLES}; GPU slots: ${N_GPUS}"
 
+# Get the absolute path of this script and its directory.
+SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
+SCRIPT_DIR=$(dirname -- "$SCRIPT_PATH")
+
 # other environment variables
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 PACKAGEROOT=${PACKAGEROOT:-${SCRIPT_DIR}}
 DATAROOT=${DATAROOT:-${PACKAGEROOT}}
 RUNPLOT=${RUNPLOT:-"YES"}

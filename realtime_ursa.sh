@@ -2,11 +2,15 @@
 
 set -euo pipefail
 
+# Get the absolute path of this script and its directory.
+SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
+SCRIPT_DIR=$(dirname -- "$SCRIPT_PATH")
+
 # Configuration for near-real-time workflow.
 CYCLE_LAG_HOURS=${CYCLE_LAG_HOURS:-4}
 N_ENSEMBLES=${N_ENSEMBLES:-18}
 N_GPUS=${N_GPUS:-3}
-PACKAGEROOT=${PACKAGEROOT:-/scratch3/BMC/gsd-hpcs/Daniel.Abdi/hrrrcast-live}
+PACKAGEROOT=${PACKAGEROOT:-$SCRIPT_DIR}
 DATAROOT=${DATAROOT:-/scratch3/NCEPDEV/stmp/Linlin.Cui/hrrrcast}
 ACCNR=${ACCNR:-gpu-ai4wp}
 FCST_ACCNR=${FCST_ACCNR:-rtgpu-ai4wp}

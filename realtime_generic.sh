@@ -2,11 +2,15 @@
 
 set -euo pipefail
 
+# Get the absolute path of this script and its directory.
+SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
+SCRIPT_DIR=$(dirname -- "$SCRIPT_PATH")
+
 # Configuration for near-real-time workflow.
 CYCLE_LAG_HOURS=${CYCLE_LAG_HOURS:-4}
 N_ENSEMBLES=${N_ENSEMBLES:-1}
 N_GPUS=${N_GPUS:-1}
-PACKAGEROOT=${PACKAGEROOT:-$PWD}
+PACKAGEROOT=${PACKAGEROOT:-$SCRIPT_DIR}
 RUNPLOT=${RUNPLOT:-YES}
 RUNCLEANUP=${RUNCLEANUP:-YES}
 RUNDA=${RUNDA:-NO}
