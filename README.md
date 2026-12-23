@@ -39,65 +39,77 @@ The repository must contain these runtime artifacts:
 - `net-diffusion/model_da.keras` — data-assimilation model, required only when
   `RUNDA=YES`
 
-The model files are stored with Git LFS. A small text file beginning with
-`version https://git-lfs.github.com/spec/v1` is an LFS pointer, not a usable
+The model files are stored with Git LFS. A small text file containing the LFS pointer, not a usable
 model.
 
 ## Installation
 
-### Standard installation
+### Get the source and model files
 
-Install Git LFS before cloning, then create the Conda environment:
+Clone the respository and get model files from Git LFS to the current directory:
 
 ```bash
 git lfs install
 git clone https://github.com/NOAA-GSL/HRRRCast-live.git
 cd HRRRCast-live
 git lfs pull
-conda env create -f environment.yaml
-conda activate hrrrcast
 ```
 
-For an existing checkout:
+For an existing checkout, materialize or refresh the model files with:
 
 ```bash
 git lfs install
 git lfs pull
 git lfs checkout
-conda env update -n hrrrcast -f environment.yaml --prune
+```
+
+Verify that the network files are now downloaded and are of size >= 190 Mb:
+
+```bash
+ls -l --block-size=M net-diffusion/
+```
+
+### Standard environment installation
+
+After obtaining the repository, create and activate the Conda environment:
+
+```bash
+conda env create -f environment.yaml
 conda activate hrrrcast
 ```
 
-Verify that the required files and installed executable are available:
+Verify that the required installed executable are available:
 
 ```bash
-test -s net-diffusion/model.keras
-test -s net-diffusion/normalize-stats.nc
-command -v wgrib2
 python -c "import tensorflow as tf; print(tf.__version__)"
+```
+
+After `environment.yaml` changes in the future, you can update the environment rather than recreate it:
+
+```bash
+conda env update -n hrrrcast -f environment.yaml --prune
 ```
 
 Cartopy downloads Natural Earth assets on first use. Run one plot while internet
 access is available, or pre-populate Cartopy's data directory before executing
 plots on an offline compute node.
 
-### Ursa installation
+### Ursa environment installation [Optional]
 
-On an Ursa login node, use the provided installer. It advertises CUDA 12.0 to
-Conda while resolving the environment:
+Pre-installed `hrrrcast` environment files are available on Ursa, and the
+workflow activates the configured `hrrrcast` environment automatically. No
+additional environment installation is needed when using that environment.
+
+However, if you prefer to install a fresh `hrrrcast` environment in your own Conda installation, run
+the provided installer on an Ursa login node. It advertises CUDA 12.0 to Conda
+while resolving the environment:
 
 ```bash
 ./install_env_ursa.sh
 conda activate hrrrcast
 ```
 
-### Updating an existing environment
-
-After `environment.yaml` changes, update rather than recreate the environment:
-
-```bash
-conda env update -n hrrrcast -f environment.yaml --prune
-```
+Then modify `etc/env.sh` to set `HRRRCAST_CONDA_ROOT` to your conda installation
 
 ## Run the workflow
 
