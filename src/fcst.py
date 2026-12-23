@@ -1402,18 +1402,8 @@ class WeatherForecaster:
         goes_valid_mask = tf.convert_to_tensor(
             goes_observations.valid_mask, dtype=tf.bool
         )
-        if goes_valid_mask.shape[-1] != 1:
-            raise ValueError(
-                "Prepared GOES valid_mask must have one shared channel."
-            )
-
-        # Invalid regridded pixels must not introduce NaNs into the prior.
         x_goes = tf.where(goes_valid_mask, raw_x_g, tf.zeros_like(raw_x_g))
-        # Band 7 is the first channel in the configured GOES stack.
-        goes_mask = tf.cast(
-            tf.logical_and(goes_valid_mask, raw_x_g[..., :1] > 0.5),
-            tf.float32,
-        )
+        goes_mask = tf.cast(goes_valid_mask, tf.float32)
         goes_variance = tf.convert_to_tensor(
             goes_observations.variances, dtype=tf.float32
         )
@@ -1844,6 +1834,8 @@ class WeatherForecaster:
                     guidance_scale,
                     num_state_channels=self.predicted_channels,
                     dense_observed_channels=dense_observed_channels,
+                    minimum_scale=0.05,
+                    maximum_scale=0.125,
                 )
             )
             logger.info(
