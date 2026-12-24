@@ -437,6 +437,12 @@ def prepare_goes_observations(
                 # compatibility with versions that expose explicit cleanup.
                 del regridder
 
+
+    # Determine coverage from unnormalized C07.
+    valid_mask = (
+        np.asarray(regridded["CMI_C07"].values, dtype=np.float32) > 0.5
+    )[np.newaxis, ..., np.newaxis]
+
     normalized_channels = []
     with xr.open_dataset(normalization_path) as normalization_dataset:
         for variable_name, normalization_name in zip(
@@ -451,10 +457,8 @@ def prepare_goes_observations(
             )
 
     values = np.stack(normalized_channels, axis=-1)[np.newaxis, ...]
-    # All GOES bands share one spatial mask. A pixel is usable only when every
-    # channel is finite, allowing the singleton mask to broadcast over bands.
-    valid_mask = np.all(np.isfinite(values), axis=-1, keepdims=True)
-    values = np.where(valid_mask, values, np.nan).astype(np.float32)
+    values = np.where(valid_mask, values, 0.0).astype(np.float32)
+
     metadata = ObservationMetadata(
         source_id=config.source_id,
         analysis_time=analysis_time,
