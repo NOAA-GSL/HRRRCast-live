@@ -50,7 +50,8 @@ def create_output_directory(base_dir: str, date_str: str) -> Path:
     return out
 
 def download_file_with_retry(url: str, output_path: Union[str, Path], max_retries: int = DEFAULT_MAX_RETRIES,
-                              retry_delay: int = DEFAULT_RETRY_DELAY, timeout: int = DEFAULT_TIMEOUT) -> bool:
+                              retry_delay: int = DEFAULT_RETRY_DELAY, timeout: int = DEFAULT_TIMEOUT,
+                              log_progress: bool = True) -> bool:
     """Download a file with retries and basic progress logging.
 
     Args:
@@ -59,6 +60,7 @@ def download_file_with_retry(url: str, output_path: Union[str, Path], max_retrie
         max_retries: Attempts before failing
         retry_delay: Delay between attempts (s)
         timeout: Per-request timeout (s)
+        log_progress: Whether to log attempts, progress, and failures
     Returns:
         True on success, False on failure.
     """
@@ -66,7 +68,8 @@ def download_file_with_retry(url: str, output_path: Union[str, Path], max_retrie
     output_path = Path(output_path)
     for attempt in range(max_retries):
         try:
-            logger.info(f"Downloading {url} (attempt {attempt+1}/{max_retries})")
+            if log_progress:
+                logger.info(f"Downloading {url} (attempt {attempt+1}/{max_retries})")
             resp = requests.get(url, stream=True, timeout=timeout)
             resp.raise_for_status()
             total = int(resp.headers.get('content-length', 0))
@@ -77,18 +80,22 @@ def download_file_with_retry(url: str, output_path: Union[str, Path], max_retrie
                         f.write(chunk)
                         if total:
                             downloaded += len(chunk)
-                            if downloaded % max((total // 10), 1) == 0:
+                            if log_progress and downloaded % max((total // 10), 1) == 0:
                                 logger.info(f"Progress: {(downloaded/total)*100:.1f}%")
-            logger.info(f"Downloaded {output_path.name}")
+            if log_progress:
+                logger.info(f"Downloaded {output_path.name}")
             return True
         except requests.exceptions.RequestException as e:
-            logger.warning(f"Download failed ({attempt+1}/{max_retries}): {e}")
+            if log_progress:
+                logger.warning(f"Download failed ({attempt+1}/{max_retries}): {e}")
             if attempt < max_retries - 1:
                 time.sleep(retry_delay)
             else:
-                logger.error(f"Failed to download {url} after {max_retries} attempts")
+                if log_progress:
+                    logger.error(f"Failed to download {url} after {max_retries} attempts")
                 return False
         except Exception as e:
-            logger.error(f"Unexpected error downloading {url}: {e}")
+            if log_progress:
+                logger.error(f"Unexpected error downloading {url}: {e}")
             return False
     return False

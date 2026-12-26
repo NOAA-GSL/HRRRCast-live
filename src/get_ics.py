@@ -76,13 +76,15 @@ def download_hrrrcast_file(year: str, month: str, day: str, hour: str,
     url, filename = get_hrrrcast_url(
         year, month, day, hour, forecast_hour, output_date, output_hour
     )
-    logger.info(
-        f"Downloading HRRRCast m00 f{forecast_hour:02d} forecast from the "
-        f"{year}-{month}-{day} {hour}:00 UTC cycle"
+    result = download_file_with_retry(
+        url, str(output_dir / filename), log_progress=False
     )
-    result = download_file_with_retry(url, str(output_dir / filename))
     if result:
-        logger.info(f"Downloaded combined HRRRCast background: {filename}")
+        logger.info(
+            "Found remote HRRRCast m00 f%02d background from the "
+            "%s-%s-%s %s:00 UTC cycle: %s",
+            forecast_hour, year, month, day, hour, filename,
+        )
     else:
         (output_dir / filename).unlink(missing_ok=True)
     return result
@@ -90,8 +92,9 @@ def download_hrrrcast_file(year: str, month: str, day: str, hour: str,
 
 def copy_local_hrrrcast_f01(source_dt, local_base_dir: str,
                             output_dir: Path, output_date: str,
-                            output_hour: str) -> bool:
-    """Link the previous local HRRRCast m00 f01 into the IC directory."""
+                            output_hour: str,
+                            forecast_hour: int = 1) -> bool:
+    """Link a local HRRRCast m00 forecast into the IC directory."""
     logger = logging.getLogger(__name__)
     source_date = source_dt.strftime('%Y%m%d')
     source_hour = source_dt.strftime('%H')
@@ -99,14 +102,14 @@ def copy_local_hrrrcast_f01(source_dt, local_base_dir: str,
         Path(local_base_dir)
         / source_date
         / source_hour
-        / f"hrrrcast.m00.t{source_hour}z.pgrb2.f01"
+        / f"hrrrcast.m00.t{source_hour}z.pgrb2.f{forecast_hour:02d}"
     )
     _, destination_name = get_hrrrcast_url(
         source_dt.strftime('%Y'),
         source_dt.strftime('%m'),
         source_dt.strftime('%d'),
         source_hour,
-        forecast_hour=1,
+        forecast_hour=forecast_hour,
         output_date=output_date,
         output_hour=output_hour,
     )
@@ -114,14 +117,14 @@ def copy_local_hrrrcast_f01(source_dt, local_base_dir: str,
     temporary = destination.with_suffix(f"{destination.suffix}.part")
 
     if not source.is_file() or source.stat().st_size == 0:
-        logger.info(f"Local HRRRCast background not found: {source}")
+        logger.debug(f"Local HRRRCast background not found: {source}")
         return False
 
     try:
         temporary.unlink(missing_ok=True)
         temporary.symlink_to(source.resolve())
         temporary.replace(destination)
-        logger.info(f"Linked local HRRRCast background: {source} -> {destination}")
+        logger.info(f"Found local HRRRCast background: {source} -> {destination}")
         return True
     except OSError as e:
         temporary.unlink(missing_ok=True)
@@ -175,11 +178,10 @@ def download_hrrr_data(datetime_str: str, base_dir: str = "{DATAROOT}/",
                        local_hrrrcast_dir: Optional[str] = None) -> dict:
     """Download an analysis or a forecast background valid at initialization.
 
-    Forecast backgrounds first link the local t-1 HRRRCast f01 when available.
-    Otherwise, remote HRRRCast cycles are searched from t-1 through the
-    configured lookback limit, using the corresponding forecast lead so every
-    candidate is valid at t. HRRR pressure/surface f01 files are the final
-    fallback.
+    Forecast backgrounds search local and remote HRRRCast cycles from t-1
+    through the configured lookback limit, using the corresponding forecast
+    lead so every candidate is valid at t. HRRR pressure/surface f01 files are
+    the final fallback.
     """
     logger = logging.getLogger(__name__)
 
@@ -214,20 +216,19 @@ def download_hrrr_data(datetime_str: str, base_dir: str = "{DATAROOT}/",
         forecast_hour = 1 if forecast_background else 0
 
         if forecast_background:
-            hrrrcast_result = copy_local_hrrrcast_f01(
-                source_dt,
-                local_hrrrcast_dir or base_dir,
-                output_dir,
-                f"{year}{month}{day}",
-                hour,
-            )
-            if hrrrcast_result:
-                results['hrrrcast'] = [True]
-                results['hrrrcast_forecast_hour'] = 1
-                results['hrrrcast_origin'] = 'local'
-            else:
-                for lead_hour in range(1, hrrrcast_lookback_hours + 1):
-                    candidate_dt = init_datetime - timedelta(hours=lead_hour)
+            hrrrcast_result = False
+            for lead_hour in range(1, hrrrcast_lookback_hours + 1):
+                candidate_dt = init_datetime - timedelta(hours=lead_hour)
+                hrrrcast_result = copy_local_hrrrcast_f01(
+                    candidate_dt,
+                    local_hrrrcast_dir or base_dir,
+                    output_dir,
+                    f"{year}{month}{day}",
+                    hour,
+                    forecast_hour=lead_hour,
+                )
+                origin = 'local'
+                if not hrrrcast_result:
                     hrrrcast_result = download_hrrrcast_file(
                         candidate_dt.strftime('%Y'),
                         candidate_dt.strftime('%m'),
@@ -238,11 +239,12 @@ def download_hrrr_data(datetime_str: str, base_dir: str = "{DATAROOT}/",
                         output_date=f"{year}{month}{day}",
                         output_hour=hour,
                     )
-                    if hrrrcast_result:
-                        results['hrrrcast'] = [True]
-                        results['hrrrcast_forecast_hour'] = lead_hour
-                        results['hrrrcast_origin'] = 'remote'
-                        break
+                    origin = 'remote'
+                if hrrrcast_result:
+                    results['hrrrcast'] = [True]
+                    results['hrrrcast_forecast_hour'] = lead_hour
+                    results['hrrrcast_origin'] = origin
+                    break
         else:
             hrrrcast_result = False
 
