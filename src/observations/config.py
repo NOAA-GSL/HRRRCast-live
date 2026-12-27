@@ -56,6 +56,7 @@ class ObservationSourceConfig:
     enabled: bool = True
     required: bool = False
     default_variance: float | None = None
+    guidance_scale: float = 1.0
     assimilation_window: AssimilationWindowConfig = field(
         default_factory=AssimilationWindowConfig
     )
@@ -82,6 +83,10 @@ class ObservationSourceConfig:
                     "default_variance must be finite and positive when supplied."
                 )
             object.__setattr__(self, "default_variance", variance)
+        guidance_scale = float(self.guidance_scale)
+        if not math.isfinite(guidance_scale) or guidance_scale < 0.0:
+            raise ValueError("guidance_scale must be finite and non-negative.")
+        object.__setattr__(self, "guidance_scale", guidance_scale)
         try:
             json.dumps(dict(self.options))
         except (TypeError, ValueError) as exc:
@@ -95,6 +100,7 @@ class ObservationSourceConfig:
             "enabled": self.enabled,
             "required": self.required,
             "default_variance": self.default_variance,
+            "guidance_scale": self.guidance_scale,
             "assimilation_window": self.assimilation_window.to_dict(),
             "options": dict(self.options),
         }
@@ -112,6 +118,7 @@ class ObservationSourceConfig:
             enabled=bool(values.get("enabled", True)),
             required=bool(values.get("required", False)),
             default_variance=values.get("default_variance"),
+            guidance_scale=values.get("guidance_scale", 1.0),
             assimilation_window=AssimilationWindowConfig.from_dict(
                 values.get("assimilation_window")
             ),

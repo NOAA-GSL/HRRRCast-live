@@ -92,6 +92,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
       "enabled": true,
       "required": false,
       "default_variance": 0.2,
+      "guidance_scale": 0.1,
       "assimilation_window": {
         "before_minutes": 15,
         "after_minutes": 15
@@ -112,10 +113,11 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | `enabled` | Whether the source is processed by default and considered by the forecast. Use one or more `--source` arguments to override the default CLI selection. |
 | `required` | If true, missing prepared data causes DA to fail. If false, the source is skipped with a warning. |
 | `default_variance` | Optional positive observation-error **variance**, in the same normalized/model space as the prepared values. Source preparation may store spatially varying variances instead. |
+| `guidance_scale` | Non-negative multiplier for this source's SDA likelihood guidance. Point-source scales multiply the per-observation density correction; dense-source scales multiply the dense residual gradient. Set to `0` to disable guidance without disabling preparation. Defaults to `1.0` when omitted. |
 | `assimilation_window` | Allowed observation-valid-time minutes before and after analysis time. |
 | `options` | Source-specific, JSON-serializable settings. |
 
-Validation rejects unsupported schema versions, duplicate IDs, negative windows, non-positive variances, and non-JSON-serializable options.
+Validation rejects unsupported schema versions, duplicate IDs, negative windows, non-positive variances, negative or non-finite guidance scales, and non-JSON-serializable options.
 
 ### GOES options
 

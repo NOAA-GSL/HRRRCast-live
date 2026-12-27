@@ -1636,6 +1636,7 @@ class WeatherForecaster:
             station_location_sets = []
             observation_sets = []
             observation_variance_sets = []
+            observation_guidance_scale_sets = []
             expected_analysis_time = init_datetime.replace(tzinfo=timezone.utc)
             model_batch = int(model_input.shape[0])
             for source in observation_config.enabled_sources:
@@ -1699,6 +1700,7 @@ class WeatherForecaster:
                 }
                 source_values = {}
                 source_variances = {}
+                source_guidance_scales = {}
                 for channel in observations.channels:
                     values = observations.values[channel]
                     variances = observations.variances[channel]
@@ -1716,11 +1718,17 @@ class WeatherForecaster:
                         )
                     source_values[channel] = values
                     source_variances[channel] = variances
+                    source_guidance_scales[channel] = np.full(
+                        (1, values.shape[1]),
+                        source.guidance_scale,
+                        dtype=np.float32,
+                    )
 
                 point_paths.append(point_path)
                 station_location_sets.append((station_groups, locations_per_var))
                 observation_sets.append(source_values)
                 observation_variance_sets.append(source_variances)
+                observation_guidance_scale_sets.append(source_guidance_scales)
             has_obs = bool(point_paths)
 
             # Load and merge station locations and observation data, or create pseudo-observations 
@@ -1736,6 +1744,9 @@ class WeatherForecaster:
                 observation_data = merge_real_observation_data(observation_sets)
                 observation_variances_per_var = merge_real_observation_data(
                     observation_variance_sets
+                )
+                observation_guidance_scales_per_var = merge_real_observation_data(
+                    observation_guidance_scale_sets
                 )
 
                 # clip observations to valid range
@@ -1815,10 +1826,27 @@ class WeatherForecaster:
             # Reduce observation guidance in areas where observation stencils overlap.
             guidance_scale = 1.0
             if H is not None and H_adjoint is not None:
-                guidance_scale = compute_point_guidance_scales(
+                density_guidance_scale = compute_point_guidance_scales(
                     H,
                     H_adjoint,
                 )
+                if has_obs:
+                    source_guidance_scale = [
+                        tf.convert_to_tensor(
+                            observation_guidance_scales_per_var[variable_index],
+                            dtype=tf.float32,
+                        )
+                        for variable_index in sorted(observation_data)
+                    ]
+                    guidance_scale = [
+                        density_scale * source_scale
+                        for density_scale, source_scale in zip(
+                            density_guidance_scale,
+                            source_guidance_scale,
+                        )
+                    ]
+                else:
+                    guidance_scale = density_guidance_scale
 
             # Increase background guidance smoothly as effective observation
             # counts decrease. Summing the inverse-density station scales
@@ -1879,7 +1907,9 @@ class WeatherForecaster:
                         ),
                         variance=goes_variance,
                         gamma=0.02,
-                        guidance_scale=0.1,
+                        guidance_scale=observation_config.get_source(
+                            "goes_abi"
+                        ).guidance_scale,
                         mask=goes_mask,
                     )
                 )
@@ -1890,7 +1920,9 @@ class WeatherForecaster:
                         channel_indices=(mrms_channel_index,),
                         variance=mrms_variance,
                         gamma=0.02,
-                        guidance_scale=0.1,
+                        guidance_scale=observation_config.get_source(
+                            "mrms"
+                        ).guidance_scale,
                         mask=mrms_mask,
                     )
                 )
@@ -1901,7 +1933,9 @@ class WeatherForecaster:
                         channel_indices=(mrms_qpe_channel_index,),
                         variance=mrms_qpe_variance,
                         gamma=0.02,
-                        guidance_scale=0.1,
+                        guidance_scale=observation_config.get_source(
+                            "mrms_qpe"
+                        ).guidance_scale,
                         mask=mrms_qpe_mask,
                     )
                 )

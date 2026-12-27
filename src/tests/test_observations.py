@@ -167,6 +167,7 @@ class ObservationConfigTest(unittest.TestCase):
 
         self.assertTrue(goes.enabled)
         self.assertEqual(goes.representation.value, "dense")
+        self.assertEqual(goes.guidance_scale, 0.1)
         self.assertEqual(goes.options["bands"], list(range(7, 17)))
         self.assertTrue(mrms.enabled)
         self.assertEqual(mrms.source_type, "mrms")
@@ -234,6 +235,7 @@ class ObservationConfigTest(unittest.TestCase):
         self.assertTrue(metar.enabled)
         self.assertEqual(metar.source_type, "awc_metar")
         self.assertEqual(metar.representation.value, "point")
+        self.assertEqual(metar.guidance_scale, 1.0)
         self.assertTrue(metar.options["historical_fallback_enabled"])
         self.assertIn("mesonet.agron.iastate.edu", metar.options["historical_endpoint"])
         self.assertTrue(acars.enabled)
@@ -257,6 +259,29 @@ class ObservationConfigTest(unittest.TestCase):
             config.save_json(path)
             restored = ObservationPipelineConfig.load_json(path)
         self.assertEqual(restored, config)
+
+    def test_guidance_scale_defaults_to_one(self) -> None:
+        source = ObservationSourceConfig.from_dict(
+            {
+                "source_id": "test",
+                "source_type": "test",
+                "representation": "point",
+            }
+        )
+        self.assertEqual(source.guidance_scale, 1.0)
+
+    def test_guidance_scale_must_be_non_negative_and_finite(self) -> None:
+        base = {
+            "source_id": "test",
+            "source_type": "test",
+            "representation": "point",
+        }
+        for invalid_scale in (-0.1, float("inf"), float("nan")):
+            with self.subTest(guidance_scale=invalid_scale):
+                with self.assertRaisesRegex(ValueError, "guidance_scale"):
+                    ObservationSourceConfig.from_dict(
+                        {**base, "guidance_scale": invalid_scale}
+                    )
 
     def test_availability_cutoff_supports_delayed_and_legacy_modes(self) -> None:
         analysis = datetime(2024, 5, 6, 23, tzinfo=timezone.utc)
