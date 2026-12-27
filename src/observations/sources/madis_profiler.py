@@ -32,7 +32,7 @@ from ._normalization import pressure_normalization_stats
 from ._point_common import (
     nearest_time_key,
     normalized_point_arrays,
-    resolve_error_stddevs,
+    resolve_default_variance,
 )
 from ._madis_archive import (
     download_hourly_archive,
@@ -221,8 +221,8 @@ def prepare_madis_profiler_observations(
     tolerance = float(config.options.get("maximum_height_difference_m", 300.0))
     if tolerance <= 0:
         raise ValueError("MADIS profiler maximum_height_difference_m must be positive.")
-    error_stddevs = resolve_error_stddevs(
-        config.options, variables, label="MADIS profiler", default=3.0
+    default_variance = resolve_default_variance(
+        config.default_variance, label="MADIS profiler"
     )
 
     analysis = as_utc(analysis_time)
@@ -299,7 +299,7 @@ def prepare_madis_profiler_observations(
                     array,
                     mean,
                     standard_deviation,
-                    error_stddevs[variable],
+                    default_variance,
                 )
             )
     metadata = ObservationMetadata(

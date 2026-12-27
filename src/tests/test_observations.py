@@ -588,6 +588,7 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
                 "representation": "point",
                 "enabled": True,
                 "required": False,
+                "default_variance": 0.1,
                 "assimilation_window": {
                     "before_minutes": before_minutes,
                     "after_minutes": 0,
@@ -595,7 +596,6 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
                 "options": {
                     "variables": list(variables),
                     "maximum_interpolation_gap_hpa": 100,
-                    "error_stddevs": {"TMP": 1.0, "SPFH": 0.001},
                     "download_attempts": 1,
                     "download_retry_seconds": 0,
                 },
@@ -689,7 +689,7 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
             self.assertIn(channel_1000, observations.channels)
             np.testing.assert_allclose(observations.values[channel_900], [[0.0]])
             np.testing.assert_allclose(observations.values[channel_1000], [[5.0]])
-            np.testing.assert_allclose(observations.variances[channel_900], [[0.25]])
+            np.testing.assert_allclose(observations.variances[channel_900], [[0.1]])
             self.assertTrue(output_path.is_file())
             self.assertNotIn(3 * 20 + MODEL_PRESSURE_LEVELS.index(800), observations.channels)
 
@@ -764,7 +764,7 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
             expected_1000 = 0.622 * 19.179969 / (1000.0 - 0.378 * 19.179969)
             np.testing.assert_allclose(observations.values[channel_900], [[expected_900]], rtol=1e-5)
             np.testing.assert_allclose(observations.values[channel_1000], [[expected_1000]], rtol=1e-5)
-            np.testing.assert_allclose(observations.variances[channel_900], [[1.0e-6]])
+            np.testing.assert_allclose(observations.variances[channel_900], [[0.1]])
             self.assertEqual(
                 observations.metadata.attributes["physical_units"]["SPFH"],
                 "kg kg-1",
@@ -781,14 +781,6 @@ class MetarSourceTest(unittest.TestCase):
     def config(*, after_minutes: int = 0, **options) -> ObservationSourceConfig:
         merged_options = {
             "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"],
-            "error_stddevs": {
-                "T2M": 1.0,
-                "D2M": 1.5,
-                "UGRD10M": 2.0,
-                "VGRD10M": 2.0,
-                "MSLMA": 150.0,
-                "VIS": 1609.344,
-            },
             "require_receipt_time": True,
             "surface_level": 20.0,
             "download_attempts": 1,
@@ -800,6 +792,7 @@ class MetarSourceTest(unittest.TestCase):
             source_type="awc_metar",
             representation=ObservationKind.POINT,
             enabled=True,
+            default_variance=0.1,
             assimilation_window=AssimilationWindowConfig(
                 before_minutes=75,
                 after_minutes=after_minutes,
@@ -1101,15 +1094,12 @@ class MetarSourceTest(unittest.TestCase):
         self.assertAlmostEqual(
             float(restored.values[133][0, 0]), expected_visibility, places=5
         )
-        expected_visibility_variance = (
-            1609.344 / (1.0 + 10.0 * 1609.344)
-        ) ** 2
         self.assertAlmostEqual(
             float(restored.variances[133][0, 0]),
-            expected_visibility_variance,
+            0.1,
             places=7,
         )
-        self.assertAlmostEqual(float(restored.variances[123][0, 0]), 0.25)
+        self.assertAlmostEqual(float(restored.variances[123][0, 0]), 0.1)
         self.assertEqual(
             restored.metadata.attributes["station_ids_by_channel"]["123"],
             ["KAAA"],

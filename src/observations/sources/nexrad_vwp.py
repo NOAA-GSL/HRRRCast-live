@@ -50,7 +50,7 @@ from ..schema import (
 )
 from ._availability import availability_cutoff
 from ._normalization import pressure_normalization_stats
-from ._point_common import normalized_point_arrays, resolve_error_stddevs
+from ._point_common import normalized_point_arrays, resolve_default_variance
 
 
 LOGGER = logging.getLogger(__name__)
@@ -965,8 +965,8 @@ def prepare_nexrad_vwp_observations(
     maximum_rms = float(config.options.get("maximum_rms_knots", 8.0))
     if maximum_height_difference <= 0.0 or maximum_rms <= 0.0:
         raise ValueError("NEXRAD VWP height tolerance and RMS threshold must be positive.")
-    error_stddevs = resolve_error_stddevs(
-        config.options, variables, label="NEXRAD VWP", default=3.0
+    default_variance = resolve_default_variance(
+        config.default_variance, label="NEXRAD VWP"
     )
 
     analysis = as_utc(analysis_time)
@@ -986,7 +986,7 @@ def prepare_nexrad_vwp_observations(
 
     locations: dict[int, list[list[float]]] = {}
     physical_values: dict[int, list[float]] = {}
-    physical_errors: dict[int, list[float]] = {}
+    rms_errors: dict[int, list[float]] = {}
     observation_times: dict[int, list[str]] = {}
     mapped_heights: dict[int, list[float]] = {}
     rms_values: dict[int, list[float]] = {}
@@ -1031,10 +1031,9 @@ def prepare_nexrad_vwp_observations(
                     ]
                 )
                 physical_values.setdefault(channel, []).append(float(value))
-                base_error = error_stddevs[variable]
                 rms_mps = level.rms_knots * _KNOTS_TO_METERS_PER_SECOND
-                physical_errors.setdefault(channel, []).append(
-                    float(np.hypot(base_error, rms_mps)) if include_rms else base_error
+                rms_errors.setdefault(channel, []).append(
+                    float(rms_mps) if include_rms else 0.0
                 )
                 observation_times.setdefault(channel, []).append(format_utc(profile.observation_time))
                 mapped_heights.setdefault(channel, []).append(level.height_msl_m)
@@ -1052,12 +1051,15 @@ def prepare_nexrad_vwp_observations(
                 normalization, variable, level_index
             )
             values = np.asarray(values_list, dtype=np.float32)
-            errors = np.asarray(physical_errors[channel], dtype=np.float32)
+            channel_rms = np.asarray(rms_errors[channel], dtype=np.float32)
             normalized_values[channel], normalized_variances[channel] = (
                 normalized_point_arrays(
-                    values, mean, standard_deviation, errors
+                    values, mean, standard_deviation, default_variance
                 )
             )
+            normalized_variances[channel] += np.square(
+                channel_rms / standard_deviation
+            )[None, :].astype(np.float32)
 
     metadata = ObservationMetadata(
         source_id=config.source_id,

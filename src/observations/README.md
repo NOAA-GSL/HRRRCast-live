@@ -112,7 +112,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | `representation` | Either `dense` for a gridded field or `point` for sparse observations. |
 | `enabled` | Whether the source is processed by default and considered by the forecast. Use one or more `--source` arguments to override the default CLI selection. |
 | `required` | If true, missing prepared data causes DA to fail. If false, the source is skipped with a warning. |
-| `default_variance` | Optional positive observation-error **variance**, in the same normalized/model space as the prepared values. Source preparation may store spatially varying variances instead. |
+| `default_variance` | Positive observation-error **variance**, in the same normalized/model space as the prepared values. Point sources apply this scalar to every prepared variable and observation. Dense preparation may store spatially varying variances instead. |
 | `guidance_scale` | Non-negative multiplier for this source's SDA likelihood guidance. Point-source scales multiply the per-observation density correction; dense-source scales multiply the dense residual gradient. Set to `0` to disable guidance without disabling preparation. Defaults to `1.0` when omitted. |
 | `assimilation_window` | Allowed observation-valid-time minutes before and after analysis time. |
 | `options` | Source-specific, JSON-serializable settings. |
@@ -227,7 +227,7 @@ The AWC Data API retains only the previous 30 days. When an uncached analysis fa
 4. Converts AWC `visib` and IEM `vsby` from statute miles to metres. Capped values such as AWC `10+` are retained at their reported lower bound, then transformed with `log(1 + VIS)` to match the model visibility channel.
 5. Projects station latitude/longitude directly into HRRR's Lambert conformal coordinate system and converts projected distance to fractional `(y, x)` grid coordinates. Stations outside the rectangular HRRR domain are rejected; coordinates inside the domain are not rounded or snapped to grid points.
 6. Normalizes `T2M`, `D2M`, `UGRD10M`, `VGRD10M`, available `MSLMA`, and transformed `VIS` with the training statistics.
-7. Converts configured physical-space observation-error standard deviations to normalized-space variances. Visibility error is propagated through the logarithmic transform with a first-order approximation.
+7. Assigns the source's normalized-space `default_variance` to every retained variable and observation.
 8. Writes station IDs, per-channel observation/receipt times, fractional grid coordinates, and API provenance in canonical metadata.
 
 Surface channel indices are derived from each configured variable name using the canonical model layout in `observations/channels.py`; observation-source configuration does not duplicate or override that mapping. `options.surface_level` controls the vertical coordinate assigned to surface observations.

@@ -37,7 +37,7 @@ from ._madis_archive import (
     find_local_hourly_archive,
 )
 from ._normalization import surface_normalization_stats
-from ._point_common import nearest_time_key
+from ._point_common import nearest_time_key, resolve_default_variance
 
 
 LOGGER = logging.getLogger(__name__)
@@ -404,7 +404,7 @@ def _read_reports(
 
 def _configured_variables(
     config: ObservationSourceConfig,
-) -> tuple[tuple[str, ...], dict[str, int], dict[str, float]]:
+) -> tuple[tuple[str, ...], dict[str, int]]:
     raw_variables = config.options.get("variables")
     if not isinstance(raw_variables, Sequence) or isinstance(raw_variables, (str, bytes)):
         raise ValueError("MADIS mesonet options.variables must be a sequence.")
@@ -420,23 +420,8 @@ def _configured_variables(
             )
         raise ValueError(f"Unsupported MADIS mesonet variables: {unsupported}.")
 
-    raw_errors = config.options.get("error_stddevs")
-    if not isinstance(raw_errors, Mapping):
-        raise ValueError("MADIS mesonet error_stddevs must be an object.")
     channel_indices = surface_channel_indices(variables)
-    error_stddevs = {str(key): float(value) for key, value in raw_errors.items()}
-    missing_errors = sorted(set(variables) - error_stddevs.keys())
-    if missing_errors:
-        raise ValueError(
-            "MADIS mesonet error_stddevs is incomplete; missing variables "
-            f"{missing_errors}."
-        )
-    if any(
-        not np.isfinite(error_stddevs[name]) or error_stddevs[name] <= 0.0
-        for name in variables
-    ):
-        raise ValueError("MADIS mesonet error stddevs must be finite and positive.")
-    return variables, channel_indices, error_stddevs
+    return variables, channel_indices
 
 
 def prepare_madis_mesonet_observations(
@@ -449,7 +434,10 @@ def prepare_madis_mesonet_observations(
 ) -> PointObservationSet:
     """Prepare QC-passing surface fields as normalized HRRR point observations."""
     _validate_source(config, "preparation")
-    variables, channel_indices, error_stddevs = _configured_variables(config)
+    variables, channel_indices = _configured_variables(config)
+    default_variance = resolve_default_variance(
+        config.default_variance, label="MADIS mesonet"
+    )
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level) or surface_level < 0.0:
         raise ValueError("MADIS mesonet surface_level must be finite and non-negative.")
@@ -500,7 +488,7 @@ def prepare_madis_mesonet_observations(
             )
             variances[channel] = np.full(
                 values[channel].shape,
-                (error_stddevs[variable] / standard_deviation) ** 2,
+                default_variance,
                 dtype=np.float32,
             )
             records_by_channel[str(channel)] = [

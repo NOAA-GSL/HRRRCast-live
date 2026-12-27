@@ -34,6 +34,7 @@ from ..schema import (
 )
 from ._availability import availability_cutoff, publication_time
 from ._normalization import pressure_normalization_stats
+from ._point_common import resolve_default_variance
 from .goes import operational_satellite, satellite_from_path, scan_start_from_path
 
 
@@ -427,9 +428,9 @@ def prepare_goes_winds_observations(
     maximum_difference = float(config.options.get("maximum_pressure_difference_hpa", 35.0))
     if not np.isfinite(maximum_difference) or maximum_difference <= 0:
         raise ValueError("maximum_pressure_difference_hpa must be positive.")
-    error_stddevs = config.options.get("error_stddevs", {})
-    if not isinstance(error_stddevs, dict):
-        raise ValueError("GOES winds error_stddevs must be an object.")
+    default_variance = resolve_default_variance(
+        config.default_variance, label="GOES winds"
+    )
 
     vectors = _read_vectors(asset, analysis_time, config)
     target_latitudes, target_longitudes = load_hrrr_grid(hrrr_grid_path)
@@ -457,9 +458,6 @@ def prepare_goes_winds_observations(
     channel_pressures: dict[str, list[float]] = {}
     with xr.open_dataset(normalization_path) as normalization:
         for variable in variables:
-            error = float(error_stddevs.get(variable, 4.0))
-            if not np.isfinite(error) or error <= 0:
-                raise ValueError(f"Invalid error standard deviation for {variable}.")
             for level_index in range(len(levels)):
                 selected = keep & (nearest_level == level_index)
                 if not np.any(selected):
@@ -480,7 +478,7 @@ def prepare_goes_winds_observations(
                 )[None, :].astype(np.float32)
                 variances[channel] = np.full(
                     values[channel].shape,
-                    (error / standard_deviation) ** 2,
+                    default_variance,
                     dtype=np.float32,
                 )
                 key = str(channel)

@@ -30,6 +30,7 @@ from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc, parse_datetime
 from ._normalization import surface_normalization_stats
+from ._point_common import resolve_default_variance
 
 LOGGER = logging.getLogger(__name__)
 _DEFAULT_CMR_ENDPOINT = "https://cmr.earthdata.nasa.gov/search/granules.json"
@@ -338,9 +339,9 @@ def prepare_ascat_observations(
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported ASCAT variables: {variables}.")
     channel_indices = surface_channel_indices(variables)
-    errors = config.options.get("error_stddevs", {})
-    if not isinstance(errors, Mapping):
-        raise ValueError("ASCAT error_stddevs must be an object.")
+    default_variance = resolve_default_variance(
+        config.default_variance, label="ASCAT"
+    )
     if config.options.get("direction_convention") != "oceanographic_to_degrees_true":
         raise ValueError("ASCAT direction_convention must explicitly be 'oceanographic_to_degrees_true'.")
     quality_reject_mask = int(config.options.get("quality_reject_mask", 7856832))
@@ -428,12 +429,9 @@ def prepare_ascat_observations(
                 normalization, variable
             )
             physical = np.asarray([record[variable] for record in records], dtype=np.float32)
-            error = float(errors[variable])
-            if error <= 0 or not np.isfinite(error):
-                raise ValueError(f"Invalid ASCAT error standard deviation for {variable}.")
             locations[channel] = np.column_stack((coordinates, np.full(len(records), float(config.options.get("surface_level", 20.0))))).astype(np.float32)
             values[channel] = ((physical - mean) / standard_deviation)[None, :]
-            variances[channel] = np.full((1, len(records)), (error / standard_deviation) ** 2, dtype=np.float32)
+            variances[channel] = np.full((1, len(records)), default_variance, dtype=np.float32)
     metadata = ObservationMetadata(
         source_id=config.source_id, analysis_time=analysis,
         observation_time=max(record["time"] for record in records),

@@ -58,12 +58,6 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         "variables": ["UGRD", "VGRD", "TMP", "SPFH"],
         "maximum_log_pressure_distance": 0.01,
         "maximum_pressure_difference_hpa": 5.0,
-        "error_stddevs": {
-            "UGRD": 3.0,
-            "VGRD": 3.0,
-            "TMP": 1.0,
-            "SPFH": 0.001,
-        },
         "require_received_time": True,
         "download_attempts": 2,
         "download_retry_seconds": 0.0,
@@ -74,6 +68,7 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         source_id="madis_acars",
         source_type="madis_acars",
         representation=ObservationKind.POINT,
+        default_variance=0.2,
         assimilation_window=AssimilationWindowConfig(40, 20),
         options=options,
     )
@@ -301,10 +296,10 @@ class MadisAcarsTest(unittest.TestCase):
                 atol=1e-4,
             )
 
-            np.testing.assert_allclose(result.variances[60 + level_index_900], [[0.04]])
-            np.testing.assert_allclose(result.variances[level_index_900], [[2.25]])
-            np.testing.assert_allclose(result.variances[20 + level_index_900], [[2.25]])
-            np.testing.assert_allclose(result.variances[100 + level_index_900], [[1.0]], atol=1e-6)
+            np.testing.assert_allclose(result.variances[60 + level_index_900], [[0.2]])
+            np.testing.assert_allclose(result.variances[level_index_900], [[0.2]])
+            np.testing.assert_allclose(result.variances[20 + level_index_900], [[0.2]])
+            np.testing.assert_allclose(result.variances[100 + level_index_900], [[0.2]])
             np.testing.assert_allclose(result.locations[level_index_900], [[0.0, 10.0, float(level_index_900)]])
 
             self.assertNotIn("tailNumber", result.metadata.attributes)

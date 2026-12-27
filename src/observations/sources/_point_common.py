@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
@@ -29,45 +27,30 @@ def nearest_time_key(
     )
 
 
-def resolve_error_stddevs(
-    options: Mapping[str, Any],
-    variables: Sequence[str],
-    *,
-    label: str,
-    default: float | None = None,
-) -> dict[str, float]:
-    """Validate configured physical-space error standard deviations."""
-    configured = options.get("error_stddevs", {})
-    if not isinstance(configured, Mapping):
-        raise ValueError(f"{label} error_stddevs must be an object.")
-    missing = sorted(set(variables) - set(configured))
-    if missing and default is None:
-        raise ValueError(f"{label} is missing error stddevs for {missing}.")
-    errors: dict[str, float] = {}
-    for variable in variables:
-        value = float(configured.get(variable, default))
-        if not np.isfinite(value) or value <= 0.0:
-            raise ValueError(
-                f"{label} error stddev for {variable!r} must be finite and positive."
-            )
-        errors[variable] = value
-    return errors
+def resolve_default_variance(value: float | None, *, label: str) -> float:
+    """Require one finite positive normalized-space variance for a source."""
+    if value is None:
+        raise ValueError(f"{label} configuration must define default_variance.")
+    variance = float(value)
+    if not np.isfinite(variance) or variance <= 0.0:
+        raise ValueError(f"{label} default_variance must be finite and positive.")
+    return variance
 
 
 def normalized_point_arrays(
     physical_values: np.ndarray,
     mean: float,
     standard_deviation: float,
-    error_stddev: float | np.ndarray,
+    normalized_variance: float | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Normalize one point channel and convert physical errors to variances."""
+    """Normalize one point channel and attach normalized-space variances."""
     physical = np.asarray(physical_values, dtype=np.float32)
-    errors = np.asarray(error_stddev, dtype=np.float64)
+    variance = np.asarray(normalized_variance, dtype=np.float32)
     normalized = ((physical - mean) / standard_deviation)[None, :].astype(
         np.float32
     )
     variances = np.broadcast_to(
-        np.square(errors / standard_deviation), physical.shape
+        variance, physical.shape
     )[None, :].astype(np.float32, copy=True)
     return normalized, variances
 

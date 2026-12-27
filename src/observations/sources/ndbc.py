@@ -44,7 +44,7 @@ from ..schema import (
     parse_datetime,
 )
 from ._normalization import surface_normalization_stats
-from ._point_common import nearest_time_key
+from ._point_common import nearest_time_key, resolve_default_variance
 
 
 LOGGER = logging.getLogger(__name__)
@@ -718,7 +718,7 @@ def ndbc_asset_from_path(path: str | Path) -> NdbcAsset:
 
 def _configured_variables(
     config: ObservationSourceConfig,
-) -> tuple[tuple[str, ...], dict[str, int], dict[str, float]]:
+) -> tuple[tuple[str, ...], dict[str, int]]:
     raw_variables = config.options.get("variables")
     if not isinstance(raw_variables, Sequence) or isinstance(raw_variables, (str, bytes)):
         raise ValueError("NDBC options.variables must be a sequence.")
@@ -728,19 +728,8 @@ def _configured_variables(
     unsupported = sorted(set(variables) - _SUPPORTED_VARIABLES)
     if unsupported:
         raise ValueError(f"Unsupported NDBC variables: {unsupported}.")
-    raw_errors = config.options.get("error_stddevs")
-    if not isinstance(raw_errors, Mapping):
-        raise ValueError("NDBC error_stddevs must be an object.")
     channels = surface_channel_indices(variables)
-    errors = {str(key): float(value) for key, value in raw_errors.items()}
-    missing_errors = sorted(set(variables) - errors.keys())
-    if missing_errors:
-        raise ValueError(
-            f"NDBC error_stddevs is incomplete; missing error stddevs {missing_errors}."
-        )
-    if any(not np.isfinite(errors[name]) or errors[name] <= 0.0 for name in variables):
-        raise ValueError("NDBC physical error stddevs must be finite and positive.")
-    return variables, channels, errors
+    return variables, channels
 
 
 def prepare_ndbc_observations(
@@ -755,7 +744,10 @@ def prepare_ndbc_observations(
     _validate_source(config, "preparation")
     if not asset.path.is_file():
         raise FileNotFoundError(f"NDBC cache does not exist: {asset.path}.")
-    variables, channels, error_stddevs = _configured_variables(config)
+    variables, channels = _configured_variables(config)
+    default_variance = resolve_default_variance(
+        config.default_variance, label="NDBC"
+    )
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level) or surface_level < 0.0:
         raise ValueError("NDBC surface_level must be finite and non-negative.")
@@ -808,10 +800,9 @@ def prepare_ndbc_observations(
                 )
             ).astype(np.float32)
             values[channel] = ((raw_values - mean) / standard_deviation)[None, :].astype(np.float32)
-            # Configured errors are physical standard deviations.  The output
-            # contract requires variance in normalized model space.
-            normalized_variance = (error_stddevs[variable] / standard_deviation) ** 2
-            variances[channel] = np.full(values[channel].shape, normalized_variance, dtype=np.float32)
+            variances[channel] = np.full(
+                values[channel].shape, default_variance, dtype=np.float32
+            )
             records_by_channel[str(channel)] = [
                 {
                     "station_id": str(selected[index]["station_id"]),
@@ -859,7 +850,7 @@ def prepare_ndbc_observations(
                 "NOAA NDBC standard-met PRES is sea-level pressure in hPa; "
                 "it is converted to Pa for MSLMA."
             ),
-            "physical_error_interpretation": "configured error_stddevs squared after normalization",
+            "variance_interpretation": "configured normalized-space default_variance",
         },
     )
     observations = PointObservationSet(metadata, locations, values, variances)

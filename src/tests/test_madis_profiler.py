@@ -28,12 +28,13 @@ def config() -> ObservationSourceConfig:
     return ObservationSourceConfig(
         source_id="madis_profiler", source_type="madis_profiler",
         representation=ObservationKind.POINT,
+        default_variance=0.2,
         assimilation_window=AssimilationWindowConfig(60, 0),
         options={
             "dataset_path": "LDAD/profiler/netCDF", "variables": ["UGRD", "VGRD"],
             "model_level_heights_msl_m": dict(zip(LEVELS, HEIGHTS)),
             "native_altitude_reference": "agl_plus_station_elevation_to_msl",
-            "maximum_height_difference_m": 150, "error_stddevs": {"UGRD": 3, "VGRD": 3},
+            "maximum_height_difference_m": 150,
             "download_attempts": 1, "download_retry_seconds": 0, "grid_id": "hrrr-conus",
         },
     )

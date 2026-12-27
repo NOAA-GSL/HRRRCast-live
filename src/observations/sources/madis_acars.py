@@ -31,7 +31,7 @@ from ._normalization import pressure_normalization_stats
 from ._point_common import (
     nearest_time_key,
     normalized_point_arrays,
-    resolve_error_stddevs,
+    resolve_default_variance,
 )
 from ._madis_archive import (
     download_hourly_archive,
@@ -423,8 +423,8 @@ def prepare_madis_acars_observations(
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported MADIS ACARS variables: {variables}.")
 
-    error_stddevs = resolve_error_stddevs(
-        config.options, variables, label="MADIS ACARS", default=1.0
+    default_variance = resolve_default_variance(
+        config.default_variance, label="MADIS ACARS"
     )
 
     log_tolerance_raw = config.options.get("maximum_log_pressure_distance", 0.06)
@@ -513,7 +513,7 @@ def prepare_madis_acars_observations(
                     values,
                     mean,
                     standard_deviation,
-                    error_stddevs[variable],
+                    default_variance,
                 )
             )
 

@@ -28,9 +28,9 @@ ANALYSIS = datetime(2024, 5, 6, 23, 30, tzinfo=UTC)
 def config(after_minutes: int = 0) -> ObservationSourceConfig:
     return ObservationSourceConfig(
         source_id="madis_maritime", source_type="madis_maritime", representation=ObservationKind.POINT,
+        default_variance=0.2,
         assimilation_window=AssimilationWindowConfig(75, after_minutes),
         options={"dataset_path": "point/maritime/netcdf", "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
-                 "error_stddevs": {"MSLMA": 150, "T2M": 1.2, "D2M": 1.8, "UGRD10M": 2.5, "VGRD10M": 2.5},
                  "surface_level": 20, "download_attempts": 1, "download_retry_seconds": 0},
     )
 
@@ -143,23 +143,17 @@ class MadisMaritimeTest(unittest.TestCase):
             surface_normalization_stats(statistics, "T2M"), (5.0, 4.0)
         )
 
-    def test_nonpositive_error_stddev_is_rejected(self) -> None:
+    def test_missing_default_variance_is_rejected(self) -> None:
         source_config = config()
         source_config = replace(
             source_config,
-            options={
-                **source_config.options,
-                "error_stddevs": {
-                    **source_config.options["error_stddevs"],
-                    "T2M": 0.0,
-                },
-            },
+            default_variance=None,
         )
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
             raw = directory / "raw.nc"
             write_raw(raw)
-            with self.assertRaisesRegex(ValueError, "finite and positive"):
+            with self.assertRaisesRegex(ValueError, "define default_variance"):
                 prepare_madis_maritime_observations(
                     MadisMaritimeAsset((raw,), ("test",), ANALYSIS),
                     ANALYSIS,

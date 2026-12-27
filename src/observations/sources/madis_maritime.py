@@ -26,7 +26,7 @@ from ._normalization import surface_normalization_stats
 from ._point_common import (
     nearest_time_key,
     normalized_point_arrays,
-    resolve_error_stddevs,
+    resolve_default_variance,
     save_point_observations,
 )
 
@@ -152,8 +152,8 @@ def prepare_madis_maritime_observations(
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported MADIS maritime variables: {variables}.")
     channels = surface_channel_indices(variables)
-    errors = resolve_error_stddevs(
-        config.options, variables, label="MADIS maritime"
+    default_variance = resolve_default_variance(
+        config.default_variance, label="MADIS maritime"
     )
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level):
@@ -326,7 +326,7 @@ def prepare_madis_maritime_observations(
                 np.asarray(physical[channel], dtype=np.float32),
                 mean,
                 standard_deviation,
-                errors[variable],
+                default_variance,
             )
 
     metadata = ObservationMetadata(

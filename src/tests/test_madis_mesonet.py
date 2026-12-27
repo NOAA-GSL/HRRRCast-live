@@ -30,13 +30,6 @@ ANALYSIS_TIME = datetime(2024, 5, 6, 23, 30, tzinfo=UTC)
 def _config(**option_updates: object) -> ObservationSourceConfig:
     options: dict[str, object] = {
         "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
-        "error_stddevs": {
-            "T2M": 1.0,
-            "D2M": 1.5,
-            "UGRD10M": 2.0,
-            "VGRD10M": 2.0,
-            "MSLMA": 100.0,
-        },
         "surface_level": 20.0,
         "download_attempts": 1,
         "download_retry_seconds": 0.0,
@@ -47,6 +40,7 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         source_id="madis_mesonet",
         source_type="madis_mesonet",
         representation=ObservationKind.POINT,
+        default_variance=0.2,
         assimilation_window=AssimilationWindowConfig(40, 20),
         options=options,
     )
@@ -225,7 +219,6 @@ class MadisMesonetTest(unittest.TestCase):
     def test_column_pwv_cannot_be_configured_as_spfh(self) -> None:
         config = _config(
             variables=["SPFH"],
-            error_stddevs={"SPFH": 0.001},
         )
         with tempfile.TemporaryDirectory() as directory_name:
             directory = Path(directory_name)

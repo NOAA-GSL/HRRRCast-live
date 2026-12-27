@@ -30,7 +30,7 @@ from ._normalization import pressure_normalization_stats
 from ._point_common import (
     nearest_time_key,
     normalized_point_arrays,
-    resolve_error_stddevs,
+    resolve_default_variance,
 )
 from ._madis_archive import (
     download_hourly_archive,
@@ -309,8 +309,8 @@ def prepare_madis_radiosonde_observations(
     variables = tuple(str(value) for value in config.options.get("variables", ()))
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported MADIS radiosonde variables: {variables}.")
-    error_stddevs = resolve_error_stddevs(
-        config.options, variables, label="MADIS radiosonde", default=1.0
+    default_variance = resolve_default_variance(
+        config.default_variance, label="MADIS radiosonde"
     )
     max_gap_hpa = float(config.options.get("maximum_interpolation_gap_hpa", 100.0))
     if not np.isfinite(max_gap_hpa) or max_gap_hpa <= 0:
@@ -386,7 +386,7 @@ def prepare_madis_radiosonde_observations(
                     values,
                     mean,
                     standard_deviation,
-                    error_stddevs[variable],
+                    default_variance,
                 )
             )
 

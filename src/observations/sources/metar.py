@@ -43,7 +43,7 @@ from ..schema import (
     parse_datetime,
 )
 from ._normalization import surface_normalization_stats
-from ._point_common import nearest_time_key
+from ._point_common import nearest_time_key, resolve_default_variance
 
 
 LOGGER = logging.getLogger(__name__)
@@ -606,21 +606,9 @@ def prepare_metar_observations(
         raise ValueError(f"Unsupported METAR variables: {unsupported}.")
     channel_indices = surface_channel_indices(variables)
 
-    if "error_stddevs" not in config.options:
-        raise ValueError("METAR configuration must define options.error_stddevs.")
-    error_stddevs = {
-        str(key): float(value)
-        for key, value in dict(config.options["error_stddevs"]).items()
-    }
-    missing_errors = sorted(set(variables) - error_stddevs.keys())
-    if missing_errors:
-        raise ValueError(
-            "METAR error_stddevs is missing configured variables: "
-            f"{missing_errors}."
-        )
-    for variable in variables:
-        if not np.isfinite(error_stddevs[variable]) or error_stddevs[variable] <= 0.0:
-            raise ValueError(f"METAR error stddev for {variable} must be finite and positive.")
+    default_variance = resolve_default_variance(
+        config.default_variance, label="METAR"
+    )
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level) or surface_level < 0.0:
         raise ValueError("METAR surface_level must be finite and non-negative.")
@@ -704,21 +692,9 @@ def prepare_metar_observations(
             values[channel] = (
                 (model_space - mean) / standard_deviation
             )[np.newaxis, :].astype(np.float32)
-            if variable == "VIS":
-                # First-order propagation through log(1 + visibility) keeps
-                # the configured error in physical metres while matching the
-                # model's transformed visibility channel.
-                transformed_error = error_stddevs[variable] / (1.0 + physical)
-                variances[channel] = np.square(
-                    transformed_error / standard_deviation
-                )[np.newaxis, :].astype(np.float32)
-            else:
-                normalized_variance = (
-                    error_stddevs[variable] / standard_deviation
-                ) ** 2
-                variances[channel] = np.full(
-                    values[channel].shape, normalized_variance, dtype=np.float32
-                )
+            variances[channel] = np.full(
+                values[channel].shape, default_variance, dtype=np.float32
+            )
             key = str(channel)
             station_ids_by_channel[key] = [
                 str(selected_reports[index]["icaoId"]).upper() for index in report_indices
