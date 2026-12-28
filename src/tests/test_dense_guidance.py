@@ -10,8 +10,9 @@ import tensorflow as tf
 from score_based_da import (
     DenseGuidance,
     PointGuidance,
-    compute_background_guidance_scales,
+    compute_channel_guidance_scales,
     compute_dense_observation_gradient,
+    compute_effective_point_counts,
     compute_point_guidance_scales,
     compute_sda_posterior_guidance,
 )
@@ -35,7 +36,7 @@ class DenseObservationGradientTest(unittest.TestCase):
 
         np.testing.assert_allclose(scales[0].numpy(), [[2.0, 1.0]])
 
-    def test_background_guidance_uses_effective_counts_and_dense_override(self) -> None:
+    def test_channel_guidance_uses_effective_point_counts(self) -> None:
         operator = lambda state: state
         operator.metadata = SimpleNamespace(
             selected_variables=np.asarray([0, 2], dtype=np.int32)
@@ -45,34 +46,59 @@ class DenseObservationGradientTest(unittest.TestCase):
             tf.constant([[2.0]], dtype=tf.float32),
         ]
 
-        background, reference_count = compute_background_guidance_scales(
+        effective_counts, reference_count = compute_effective_point_counts(
             operator,
             scales,
             num_state_channels=4,
-            dense_observed_channels=(2,),
+        )
+        channel_scales = compute_channel_guidance_scales(
+            effective_counts,
+            reference_count,
+            minimum_scale=1.0,
+            maximum_scale=100.0,
         )
 
         self.assertAlmostEqual(reference_count, 1.75)
         expected = np.asarray(
             [
-                0.05 + 0.075 * 1.75 / 3.25,
-                0.125,
-                0.05,
-                0.125,
+                1.0 + 99.0 * (1.0 - 1.5 / 1.75),
+                100.0,
+                1.0,
+                100.0,
             ],
             dtype=np.float32,
         )
-        np.testing.assert_allclose(background.numpy(), expected)
+        np.testing.assert_allclose(channel_scales.numpy(), expected, rtol=1e-6)
 
-    def test_background_guidance_without_points_uses_maximum_scale(self) -> None:
-        background, reference_count = compute_background_guidance_scales(
+    def test_channel_guidance_clamps_median_and_higher_counts_to_minimum(self) -> None:
+        channel_scales = compute_channel_guidance_scales(
+            [0.0, 5.0, 10.0, 20.0],
+            reference_count=10.0,
+            minimum_scale=1.0,
+            maximum_scale=100.0,
+        )
+
+        np.testing.assert_allclose(
+            channel_scales.numpy(),
+            [100.0, 50.5, 1.0, 1.0],
+        )
+
+    def test_channel_guidance_without_points_uses_maximum_scale(self) -> None:
+        effective_counts, reference_count = compute_effective_point_counts(
             None,
             1.0,
             num_state_channels=3,
         )
+        channel_scales = compute_channel_guidance_scales(
+            effective_counts,
+            reference_count,
+        )
 
         self.assertEqual(reference_count, 1.0)
-        np.testing.assert_allclose(background.numpy(), [0.125, 0.125, 0.125])
+        np.testing.assert_allclose(
+            channel_scales.numpy(),
+            [0.125, 0.125, 0.125],
+        )
 
     def test_masked_cells_ignore_nan_values_and_variances(self) -> None:
         prediction = tf.zeros((1, 1, 2, 1), dtype=tf.float32)
@@ -198,6 +224,57 @@ class DenseObservationGradientTest(unittest.TestCase):
             guidance_score.numpy(),
             np.asarray([[[[1.0]]]], dtype=np.float32),
         )
+
+    def test_progress_metrics_report_fit_and_background_separately(self) -> None:
+        x_t = tf.zeros((1, 1, 1, 2), dtype=tf.float32)
+
+        def operator(state: tf.Tensor) -> list[tf.Tensor]:
+            return [state[:, 0, 0, :1]]
+
+        def adjoint(residual: list[tf.Tensor]) -> tf.Tensor:
+            return tf.pad(
+                tf.reshape(residual[0], (1, 1, 1, 1)),
+                [[0, 0], [0, 0], [0, 0], [0, 1]],
+            )
+
+        operator.selected_vars = np.asarray([0], dtype=np.int32)
+        _, _, metrics = compute_sda_posterior_guidance(
+            x_t=x_t,
+            denoise_fn=lambda state: state,
+            t=tf.constant(0, dtype=tf.int32),
+            point_guidance=PointGuidance(
+                observations=[tf.constant([[2.0]], dtype=tf.float32)],
+                operator=operator,
+                adjoint=adjoint,
+                variance=1.0,
+                gamma=0.0,
+            ),
+            dense_guidance=[
+                DenseGuidance(
+                    target=tf.constant([[[[3.0]]]], dtype=tf.float32),
+                    channel_indices=(1,),
+                    variance=1.0,
+                    gamma=0.0,
+                    diagnostic_group="background",
+                )
+            ],
+            return_metrics=True,
+        )
+
+        self.assertGreater(float(metrics.local_reduction_percent.numpy()), 0.0)
+        self.assertGreater(float(metrics.correction_rms.numpy()), 0.0)
+        self.assertIsNotNone(metrics.point_rmse)
+        self.assertIsNotNone(metrics.observation_rmse)
+        self.assertIsNotNone(metrics.background_rmse)
+        self.assertTrue(bool(metrics.finite.numpy()))
+
+    def test_dense_guidance_rejects_unknown_diagnostic_group(self) -> None:
+        with self.assertRaisesRegex(ValueError, "diagnostic_group"):
+            DenseGuidance(
+                target=tf.zeros((1, 1, 1, 1), dtype=tf.float32),
+                channel_indices=(0,),
+                diagnostic_group="unknown",
+            )
 
 
 if __name__ == "__main__":

@@ -54,7 +54,8 @@ from score_based_da import (
     create_pseudo_station_locations,
     merge_real_observation_data,
     merge_real_station_locations,
-    compute_background_guidance_scales,
+    compute_channel_guidance_scales,
+    compute_effective_point_counts,
     compute_point_guidance_scales,
 )
 from observations import (
@@ -996,39 +997,107 @@ class WeatherForecaster:
             X_in: tf.Tensor,
             X_noisy: tf.Tensor,
             step_t: tf.Tensor,
-        ) -> tuple[tf.Tensor, tf.Tensor]:
+            *,
+            collect_metrics: bool = False,
+        ):
             def denoise_fn(noisy_state: tf.Tensor) -> tf.Tensor:
                 X_model = build_diffusion_input(
                     X_in, noisy_state, step_t
                 )
                 return model.predict(X_model)
             # Apply SDA guidance
-            x_0_pred, _ = compute_sda_posterior_guidance(
+            guidance_result = compute_sda_posterior_guidance(
                 x_t=X_noisy,
                 denoise_fn=denoise_fn,
                 t=step_t,
                 point_guidance=point_guidance,
                 dense_guidance=dense_guidance,
+                return_metrics=collect_metrics,
             )
+            if collect_metrics:
+                x_0_pred, _, metrics = guidance_result
+            else:
+                x_0_pred, _ = guidance_result
+                metrics = None
 
             eps = compute_epsilon(X_noisy, x_0_pred, step_t)
-            return x_0_pred, eps
+            return x_0_pred, eps, metrics
 
         # iterate over diffusion steps
         n_steps = tf.shape(self.inference_steps)[0]
         prev_x0 = None
         prev_h = None
-        for t_ in tqdm(
+        initial_fit = {
+            "point": None,
+            "observation": None,
+            "background": None,
+        }
+        progress_bar = tqdm(
             tf.range(n_steps),
             total=int(n_steps),
             desc="SDA diffusion",
             unit="step",
-        ):
+        )
+        for t_ in progress_bar:
             ti = n_steps - 1 - t_
 
             # compute predicted noise epsilon at this step
             t = tf.gather(self.inference_steps, ti)
-            x0_t, epsilon_t = predict_x0_and_epsilon(X, Xn, t)
+            x0_t, epsilon_t, metrics = predict_x0_and_epsilon(
+                X, Xn, t, collect_metrics=True
+            )
+
+            # Update progress bar postfix with metrics
+            postfix = {
+                "local": (
+                    f"{float(metrics.local_reduction_percent.numpy()):+.1f}%"
+                ),
+                "corr": f"{float(metrics.correction_rms.numpy()):.3g}",
+                "finite": bool(metrics.finite.numpy()),
+            }
+            metric_values = {
+                "point": (
+                    metrics.point_rmse,
+                    metrics.unguided_point_rmse,
+                ),
+                "observation": (
+                    metrics.observation_rmse,
+                    metrics.unguided_observation_rmse,
+                ),
+                "background": (
+                    metrics.background_rmse,
+                    metrics.unguided_background_rmse,
+                ),
+            }
+            for name, (value, unguided_value) in metric_values.items():
+                if value is None:
+                    continue
+                current = float(value.numpy())
+                if initial_fit[name] is None:
+                    initial_fit[name] = (
+                        float(unguided_value.numpy())
+                        if unguided_value is not None
+                        else current
+                    )
+                baseline = initial_fit[name]
+                ratio = current / baseline if baseline > 0.0 else 0.0
+                short_name = {
+                    "point": "pt",
+                    "observation": "obs",
+                    "background": "bkg",
+                }[name]
+                postfix[short_name] = f"{ratio:.3f}x"
+            if (
+                metrics.observation_rmse is not None
+                and initial_fit["observation"] is not None
+                and initial_fit["observation"] > 0.0
+            ):
+                observation_ratio = (
+                    float(metrics.observation_rmse.numpy())
+                    / initial_fit["observation"]
+                )
+                postfix["total"] = f"{100.0 * (1.0 - observation_ratio ** 2):+.1f}%"
+            progress_bar.set_postfix(postfix, refresh=False)
 
             # Choose diffusion sampler
             if ti == 0:
@@ -1038,7 +1107,9 @@ class WeatherForecaster:
 
                 if self.diffusion_sampler == "ddim-heun":
                     x_tm1_pred = ddim(Xn, epsilon_t, t, tm1, seed=member, eta=0.0)
-                    _, epsilon_tm1 = predict_x0_and_epsilon(X, x_tm1_pred, tm1)
+                    _, epsilon_tm1, _ = predict_x0_and_epsilon(
+                        X, x_tm1_pred, tm1
+                    )
 
                     Xn = ddim_heun(Xn, epsilon_t, epsilon_tm1, t, tm1, seed=member, eta=0.0)
                 elif self.diffusion_sampler == "dpmpp-2m":
@@ -1858,7 +1929,12 @@ class WeatherForecaster:
 
             # Reduce observation guidance in areas where observation stencils overlap.
             guidance_scale = 1.0
+            background_guidance_scale = 0.1
+
             if H is not None and H_adjoint is not None:
+                # Compute guidance scales for each point-observation block based on 
+                # the density of observations in the state space. This helps to avoid 
+                # over-constraining the analysis in regions with many overlapping observations.
                 density_guidance_scale = compute_point_guidance_scales(
                     H,
                     H_adjoint,
@@ -1881,32 +1957,70 @@ class WeatherForecaster:
                 else:
                     guidance_scale = density_guidance_scale
 
-            # Increase background guidance smoothly as effective observation
-            # counts decrease. Summing the inverse-density station scales
-            # discounts observations whose operator stencils overlap.
-            dense_observed_channels = tuple(
-                channel
-                for channel in (mrms_channel_index, mrms_qpe_channel_index)
-                if channel is not None
-            )
-            background_guidance_scale, reference_observation_count = (
-                compute_background_guidance_scales(
-                    H,
-                    guidance_scale,
-                    num_state_channels=self.predicted_channels,
-                    dense_observed_channels=dense_observed_channels,
+                # Scale each point-observation block according to the effective count
+                # for its state channel. Summing only the inverse-density scales keeps
+                # configured source weights from changing the estimated observation
+                # count.
+                effective_observation_counts, reference_observation_count = (
+                    compute_effective_point_counts(
+                        H,
+                        density_guidance_scale,
+                        self.predicted_channels,
+                    )
+                )
+                observation_channel_scales = compute_channel_guidance_scales(
+                    effective_observation_counts,
+                    reference_observation_count,
+                    minimum_scale=1.0,
+                    maximum_scale=4.0,
+                )
+                logger.info(
+                    "Point guidance uses density-adjusted observation counts with "
+                    "reference count %.1f and channel scale range %.3f-%.3f.",
+                    reference_observation_count,
+                    float(tf.reduce_min(observation_channel_scales).numpy()),
+                    float(tf.reduce_max(observation_channel_scales).numpy()),
+                )
+
+                selected_variables = tuple(
+                    int(value) for value in H.metadata.selected_variables
+                )
+                guidance_scale = [
+                    block_scale * observation_channel_scales[variable_index]
+                    for variable_index, block_scale in zip(
+                        selected_variables,
+                        guidance_scale,
+                    )
+                ]
+
+                # Increase background guidance for channels with fewer effective
+                # point observations. Channels with direct dense observations retain
+                # the minimum background scale so the dense source remains primary.
+                background_guidance_scale = compute_channel_guidance_scales(
+                    effective_observation_counts,
+                    reference_observation_count,
                     minimum_scale=0.05,
                     maximum_scale=0.125,
                 )
-            )
-            logger.info(
-                "Background guidance uses density-adjusted observation counts "
-                "with reference count %.1f and scale range %.3f-%.3f.",
-                reference_observation_count,
-                float(tf.reduce_min(background_guidance_scale).numpy()),
-                float(tf.reduce_max(background_guidance_scale).numpy()),
-            )
+                dense_observed_channels = tuple(
+                    channel
+                    for channel in (mrms_channel_index, mrms_qpe_channel_index)
+                    if channel is not None
+                )
+                dense_channel_indices = tf.constant(
+                    dense_observed_channels,
+                    dtype=tf.int32,
+                )[:, tf.newaxis]
+                background_guidance_scale = tf.tensor_scatter_nd_update(
+                    background_guidance_scale,
+                    dense_channel_indices,
+                    tf.fill([len(dense_observed_channels)], 0.05),
+                )
 
+
+            # Build guidance objects for point and dense sources. The point 
+            # guidance uses the merged observation operator and its adjoint, while 
+            # the dense guidance uses the loaded dense observations and their masks.
             point_guidance = (
                 PointGuidance(
                     observations=y_obs,
@@ -1929,6 +2043,7 @@ class WeatherForecaster:
                         variance=0.3,
                         gamma=0.03,
                         guidance_scale=background_guidance_scale,
+                        diagnostic_group="background",
                     )
                 )
             if x_goes is not None:

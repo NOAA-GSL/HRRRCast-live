@@ -2227,33 +2227,14 @@ def compute_point_guidance_scales(
     ]
 
 
-def compute_background_guidance_scales(
+def compute_effective_point_counts(
     H: Callable | None,
     point_guidance_scales: float | tf.Tensor | Sequence[float | tf.Tensor],
-    *,
     num_state_channels: int,
-    dense_observed_channels: Sequence[int] = (),
-    minimum_scale: float = 0.05,
-    maximum_scale: float = 0.125,
-) -> tuple[tf.Tensor, float]:
-    """Scale background guidance from density-adjusted point counts.
-
-    Channels with fewer effective point observations receive stronger background
-    guidance. Channels directly constrained by a dense state observation are set
-    to ``minimum_scale``.
-    """
+) -> tuple[np.ndarray, float]:
+    """Aggregate density-adjusted point counts by state channel."""
     if num_state_channels < 1:
         raise ValueError("num_state_channels must be positive.")
-    if (
-        not np.isfinite(minimum_scale)
-        or not np.isfinite(maximum_scale)
-        or minimum_scale <= 0.0
-        or maximum_scale < minimum_scale
-    ):
-        raise ValueError(
-            "Background guidance scales must be finite, positive, and ordered."
-        )
-
     effective_counts = np.zeros(num_state_channels, dtype=np.float32)
     if H is not None:
         metadata = getattr(H, "metadata", None)
@@ -2281,22 +2262,45 @@ def compute_background_guidance_scales(
     reference_count = (
         float(np.median(positive_counts)) if positive_counts.size else 1.0
     )
-    background_scales = (
-        minimum_scale
-        + (maximum_scale - minimum_scale)
-        * reference_count
-        / (effective_counts + reference_count)
+    return effective_counts, reference_count
+
+
+def compute_channel_guidance_scales(
+    effective_counts: np.ndarray | Sequence[float],
+    reference_count: float,
+    *,
+    minimum_scale: float = 0.05,
+    maximum_scale: float = 0.125,
+) -> tf.Tensor:
+    """Compute per-channel point-guidance scales from effective counts.
+
+    Channels at or above ``reference_count`` receive ``minimum_scale``. Channels
+    below it are linearly interpolated from ``maximum_scale`` at zero effective
+    observations to ``minimum_scale`` at ``reference_count``.
+    """
+    effective_counts = np.asarray(effective_counts, dtype=np.float32)
+    if effective_counts.ndim != 1 or effective_counts.size < 1:
+        raise ValueError("effective_counts must be a non-empty one-dimensional array.")
+    if not np.all(np.isfinite(effective_counts)) or np.any(effective_counts < 0.0):
+        raise ValueError("effective_counts must be finite and non-negative.")
+    if not np.isfinite(reference_count) or reference_count <= 0.0:
+        raise ValueError("reference_count must be finite and positive.")
+    if (
+        not np.isfinite(minimum_scale)
+        or not np.isfinite(maximum_scale)
+        or minimum_scale <= 0.0
+        or maximum_scale < minimum_scale
+    ):
+        raise ValueError(
+            "Channel guidance scales must be finite, positive, and ordered."
+        )
+
+    count_fraction = np.clip(effective_counts / reference_count, 0.0, 1.0)
+    channel_scales = (
+        maximum_scale
+        - (maximum_scale - minimum_scale) * count_fraction
     ).astype(np.float32)
-
-    for channel_index in dense_observed_channels:
-        index = int(channel_index)
-        if not 0 <= index < num_state_channels:
-            raise ValueError(
-                f"Dense-observed channel {index} is outside the state channels."
-            )
-        background_scales[index] = minimum_scale
-
-    return tf.convert_to_tensor(background_scales, dtype=tf.float32), reference_count
+    return tf.convert_to_tensor(channel_scales, dtype=tf.float32)
 
 
 def _normalize_observation_variances(
@@ -2500,6 +2504,7 @@ class DenseGuidance:
     gamma: tf.Tensor | float = 0.01
     guidance_scale: tf.Tensor | float = 1.0
     mask: tf.Tensor | None = None
+    diagnostic_group: str = "observation"
 
     def __post_init__(self) -> None:
         indices = tuple(self.channel_indices)
@@ -2518,7 +2523,34 @@ class DenseGuidance:
             raise ValueError(
                 "Dense guidance channel indices must be unique within a term."
             )
+        if self.diagnostic_group not in ("observation", "background"):
+            raise ValueError(
+                "Dense guidance diagnostic_group must be 'observation' or "
+                "'background'."
+            )
         object.__setattr__(self, "channel_indices", tuple(map(int, indices)))
+
+
+@dataclass(frozen=True)
+class SDAProgressMetrics:
+    """Scalar diagnostics for one clean-state SDA correction.
+
+    ``local_reduction_percent`` uses the timestep-dependent variances that
+    generated the correction. The RMSE values intentionally omit guidance
+    scales and diffusion variance, making them a fixed ruler across diffusion
+    steps and parameter experiments. ``observation_rmse`` combines point and
+    dense observation terms while excluding background guidance.
+    """
+
+    local_reduction_percent: tf.Tensor
+    correction_rms: tf.Tensor
+    unguided_point_rmse: tf.Tensor | None
+    unguided_observation_rmse: tf.Tensor | None
+    unguided_background_rmse: tf.Tensor | None
+    point_rmse: tf.Tensor | None
+    observation_rmse: tf.Tensor | None
+    background_rmse: tf.Tensor | None
+    finite: tf.Tensor
 
 
 def compute_dense_observation_gradient(
@@ -2615,7 +2647,11 @@ def compute_sda_posterior_guidance(
     t: tf.Tensor,
     point_guidance: PointGuidance | None = None,
     dense_guidance: Sequence[DenseGuidance] | None = None,
-) -> tuple[tf.Tensor, tf.Tensor]:
+    return_metrics: bool = False,
+) -> (
+    tuple[tf.Tensor, tf.Tensor]
+    | tuple[tf.Tensor, tf.Tensor, SDAProgressMetrics]
+):
     """Propagate clean-state point and dense guidance through the denoiser.
 
     ``PointGuidance`` supplies point observations together with their operator,
@@ -2628,7 +2664,8 @@ def compute_sda_posterior_guidance(
     clean-prediction correction
     ``delta_x_0 = (sigma_t^2 / mu_t) * likelihood_score``.
 
-    Returns ``(guided_x_0, posterior_guidance_score)``.
+    Returns ``(guided_x_0, posterior_guidance_score)``. When
+    ``return_metrics`` is true, an :class:`SDAProgressMetrics` value is appended.
     """
     x_t = tf.cast(x_t, tf.float32)
     with tf.GradientTape() as tape:
@@ -2694,8 +2731,180 @@ def compute_sda_posterior_guidance(
     clean_correction_scale = (1.0 - alpha_bar_t) / tf.sqrt(
         alpha_bar_t + 1e-12
     )
-    guided_x_0 = x_0 + clean_correction_scale * posterior_guidance_score
-    return guided_x_0, posterior_guidance_score
+    correction = clean_correction_scale * posterior_guidance_score
+    guided_x_0 = x_0 + correction
+    if not return_metrics:
+        return guided_x_0, posterior_guidance_score
+
+    def evaluate_guidance_fit(state: tf.Tensor):
+        """Return local objective and fixed-ruler residual accumulators."""
+        local_objective = tf.constant(0.0, dtype=tf.float32)
+        point_squared_error = tf.constant(0.0, dtype=tf.float32)
+        point_count = tf.constant(0.0, dtype=tf.float32)
+        observation_squared_error = tf.constant(0.0, dtype=tf.float32)
+        observation_count = tf.constant(0.0, dtype=tf.float32)
+        background_squared_error = tf.constant(0.0, dtype=tf.float32)
+        background_count = tf.constant(0.0, dtype=tf.float32)
+
+        if point_guidance is not None:
+            predictions = point_guidance.operator(state)
+            metadata = getattr(point_guidance.operator, "metadata", None)
+            if metadata is not None:
+                observations = _validate_guidance_observations(
+                    point_guidance.observations,
+                    metadata,
+                    tf.shape(predictions[0])[0],
+                )
+            else:
+                observations = [
+                    tf.cast(block, tf.float32)
+                    for block in point_guidance.observations
+                ]
+            variances = _normalize_observation_variances(
+                point_guidance.variance, predictions
+            )
+            scales = _normalize_guidance_scales(
+                point_guidance.guidance_scale, predictions
+            )
+            diffusion_variance = (
+                tf.cast(point_guidance.gamma, tf.float32)
+                * (1.0 - alpha_bar_t)
+                / (alpha_bar_t + 1e-12)
+            )
+            diagnostic_weights = (
+                _effective_observation_weights(
+                    point_guidance.operator, point_guidance.weights
+                )
+                if point_guidance.weights is not None
+                else [tf.constant(1.0, dtype=tf.float32)] * len(predictions)
+            )
+            for prediction, observation, variance, scale, weight in zip(
+                predictions,
+                observations,
+                variances,
+                scales,
+                diagnostic_weights,
+            ):
+                residual = tf.cast(prediction - observation, tf.float32)
+                squared_error = tf.square(residual)
+                # Absolute weights keep this monitoring objective non-negative
+                # even when a custom operator uses signed channel weights.
+                local_objective += tf.reduce_sum(
+                    squared_error
+                    * scale
+                    * tf.abs(tf.cast(weight, tf.float32))
+                    / (variance + diffusion_variance)
+                )
+                block_count = tf.cast(tf.size(residual), tf.float32)
+                block_squared_error = tf.reduce_sum(squared_error)
+                point_squared_error += block_squared_error
+                point_count += block_count
+                observation_squared_error += block_squared_error
+                observation_count += block_count
+
+        for dense_term in dense_guidance or ():
+            channel_indices = tf.constant(
+                dense_term.channel_indices, dtype=tf.int32
+            )
+            prediction = tf.gather(state, channel_indices, axis=-1)
+            target = tf.cast(dense_term.target, tf.float32)
+            if dense_term.mask is None:
+                valid_mask = tf.ones_like(target, dtype=tf.bool)
+            else:
+                valid_mask = tf.broadcast_to(
+                    tf.cast(dense_term.mask, tf.bool), tf.shape(target)
+                )
+            safe_target = tf.where(valid_mask, target, prediction)
+            squared_error = tf.square(prediction - safe_target)
+            variance = tf.broadcast_to(
+                tf.cast(dense_term.variance, tf.float32), tf.shape(target)
+            )
+            safe_variance = tf.where(
+                valid_mask, variance, tf.ones_like(variance)
+            )
+            scale = tf.broadcast_to(
+                tf.cast(dense_term.guidance_scale, tf.float32), tf.shape(target)
+            )
+            diffusion_variance = (
+                tf.cast(dense_term.gamma, tf.float32)
+                * (1.0 - alpha_bar_t)
+                / (alpha_bar_t + 1e-12)
+            )
+            local_values = tf.where(
+                valid_mask,
+                squared_error * scale / (safe_variance + diffusion_variance),
+                tf.zeros_like(squared_error),
+            )
+            local_objective += tf.reduce_sum(local_values)
+
+            term_squared_error = tf.reduce_sum(
+                tf.where(valid_mask, squared_error, tf.zeros_like(squared_error))
+            )
+            term_count = tf.reduce_sum(tf.cast(valid_mask, tf.float32))
+            if dense_term.diagnostic_group == "background":
+                background_squared_error += term_squared_error
+                background_count += term_count
+            else:
+                observation_squared_error += term_squared_error
+                observation_count += term_count
+
+        return (
+            local_objective,
+            point_squared_error,
+            point_count,
+            observation_squared_error,
+            observation_count,
+            background_squared_error,
+            background_count,
+        )
+
+    before_fit = evaluate_guidance_fit(x_0)
+    after_fit = evaluate_guidance_fit(guided_x_0)
+    local_reduction_percent = 100.0 * tf.math.divide_no_nan(
+        before_fit[0] - after_fit[0], before_fit[0]
+    )
+
+    def accumulated_rmse(squared_error: tf.Tensor, count: tf.Tensor):
+        if float(count.numpy()) == 0.0:
+            return None
+        return tf.sqrt(tf.math.divide_no_nan(squared_error, count))
+
+    unguided_point_rmse = accumulated_rmse(before_fit[1], before_fit[2])
+    unguided_observation_rmse = accumulated_rmse(before_fit[3], before_fit[4])
+    unguided_background_rmse = accumulated_rmse(before_fit[5], before_fit[6])
+    point_rmse = accumulated_rmse(after_fit[1], after_fit[2])
+    observation_rmse = accumulated_rmse(after_fit[3], after_fit[4])
+    background_rmse = accumulated_rmse(after_fit[5], after_fit[6])
+    correction_rms = tf.sqrt(tf.reduce_mean(tf.square(correction)))
+    finite_values = [
+        local_reduction_percent,
+        correction_rms,
+        *(value for value in (
+            unguided_point_rmse,
+            unguided_observation_rmse,
+            unguided_background_rmse,
+            point_rmse,
+            observation_rmse,
+            background_rmse,
+        ) if value is not None),
+    ]
+    finite = tf.reduce_all(
+        tf.stack([
+            tf.reduce_all(tf.math.is_finite(value)) for value in finite_values
+        ])
+    )
+    metrics = SDAProgressMetrics(
+        local_reduction_percent=local_reduction_percent,
+        correction_rms=correction_rms,
+        unguided_point_rmse=unguided_point_rmse,
+        unguided_observation_rmse=unguided_observation_rmse,
+        unguided_background_rmse=unguided_background_rmse,
+        point_rmse=point_rmse,
+        observation_rmse=observation_rmse,
+        background_rmse=background_rmse,
+        finite=finite,
+    )
+    return guided_x_0, posterior_guidance_score, metrics
 
 # ==== Create station locations for pseudo-observations ====
 
