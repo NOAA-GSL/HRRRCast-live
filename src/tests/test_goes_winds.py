@@ -58,7 +58,7 @@ def config(*, bands=(2, 14), before=90):
         representation=ObservationKind.POINT,
         enabled=False,
         required=False,
-        default_variance=0.2,
+        variance_scale=0.2,
         assimilation_window=AssimilationWindowConfig(before, 0),
         options={
             "product": "ABI-L2-DMWF",
@@ -191,7 +191,7 @@ class GoesWindsTest(unittest.TestCase):
             np.testing.assert_allclose(observations.values[u900], [[5.0]], atol=1e-6)
             np.testing.assert_allclose(observations.values[v900], [[0.0]], atol=1e-6)
             np.testing.assert_allclose(observations.values[v750], [[-4.0]], atol=1e-6)
-            np.testing.assert_allclose(observations.variances[u900], [[0.2]])
+            self.assertIsNone(observations.variances)
             self.assertTrue(output_path.is_file())
             self.assertEqual(observations.metadata.attributes["quality_policy"], "DQF equals zero")
 

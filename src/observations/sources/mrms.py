@@ -393,8 +393,6 @@ def prepare_mrms_observations(
         raise ValueError("MRMS preparation requires source_type='mrms'.")
     if config.representation is not ObservationKind.DENSE:
         raise ValueError("MRMS must use the dense observation representation.")
-    if config.default_variance is None:
-        raise ValueError("MRMS configuration must define default_variance.")
     if not asset.path.is_file():
         raise FileNotFoundError(f"MRMS reflectivity file does not exist: {asset.path}.")
 
@@ -531,11 +529,12 @@ def prepare_mrms_observations(
     quality_floor = float(options.get("quality_variance_floor", 0.1))
     if not 0.0 < quality_floor <= 1.0:
         raise ValueError("quality_variance_floor must be in (0, 1].")
-    variances = (
-        np.float32(config.default_variance)
-        / np.maximum(quality, np.float32(quality_floor))
-    ).astype(np.float32)
-    variances = np.where(valid_mask_2d, variances, np.nan)
+    variances = None
+    if asset.quality_path is not None:
+        variances = (
+            np.float32(1.0) / np.maximum(quality, np.float32(quality_floor))
+        ).astype(np.float32)
+        variances = np.where(valid_mask_2d, variances, np.nan)
 
     age_minutes = (analysis_time_naive - observation_time).total_seconds() / 60.0
     values = normalized[np.newaxis, ..., np.newaxis]
@@ -543,7 +542,11 @@ def prepare_mrms_observations(
     quality_array = np.where(valid_mask_2d, quality, np.nan)[
         np.newaxis, ..., np.newaxis
     ].astype(np.float32)
-    variance_array = variances[np.newaxis, ..., np.newaxis]
+    variance_array = (
+        variances[np.newaxis, ..., np.newaxis]
+        if variances is not None
+        else None
+    )
     age_array = np.full(values.shape, np.float32(age_minutes), dtype=np.float32)
     age_array = np.where(valid_mask, age_array, np.nan).astype(np.float32)
 
@@ -563,6 +566,12 @@ def prepare_mrms_observations(
                 else None
             ),
             "quality_source": quality_source,
+            "variance_interpretation": (
+                "relative_inverse_quality"
+                if variances is not None
+                else "omitted_no_observed_quality"
+            ),
+            "quality_variance_floor": quality_floor,
             "source_object": asset.object_key,
             "source_file": asset.path.name,
             "quality_source_object": asset.quality_object_key,

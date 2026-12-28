@@ -28,7 +28,7 @@ ANALYSIS = datetime(2024, 5, 6, 23, 30, tzinfo=UTC)
 def config(after_minutes: int = 0) -> ObservationSourceConfig:
     return ObservationSourceConfig(
         source_id="madis_maritime", source_type="madis_maritime", representation=ObservationKind.POINT,
-        default_variance=0.2,
+        variance_scale=0.2,
         assimilation_window=AssimilationWindowConfig(75, after_minutes),
         options={"dataset_path": "point/maritime/netcdf", "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
                  "surface_level": 20, "download_attempts": 1, "download_retry_seconds": 0},
@@ -142,26 +142,5 @@ class MadisMaritimeTest(unittest.TestCase):
         self.assertEqual(
             surface_normalization_stats(statistics, "T2M"), (5.0, 4.0)
         )
-
-    def test_missing_default_variance_is_rejected(self) -> None:
-        source_config = config()
-        source_config = replace(
-            source_config,
-            default_variance=None,
-        )
-        with tempfile.TemporaryDirectory() as name:
-            directory = Path(name)
-            raw = directory / "raw.nc"
-            write_raw(raw)
-            with self.assertRaisesRegex(ValueError, "define default_variance"):
-                prepare_madis_maritime_observations(
-                    MadisMaritimeAsset((raw,), ("test",), ANALYSIS),
-                    ANALYSIS,
-                    directory / "unused-grid.npz",
-                    directory / "unused-normalization.nc",
-                    directory / "obs.npz",
-                    source_config,
-                )
-
 
 if __name__ == "__main__": unittest.main()

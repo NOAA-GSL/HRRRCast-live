@@ -132,23 +132,20 @@ class PointObservationSet:
     """Point observations grouped by model-state channel.
 
     ``locations[channel]`` has shape ``(observations, 3)`` and stores fractional
-    model-grid ``(y, x, level)`` coordinates. ``values[channel]`` and
-    ``variances[channel]`` have shape ``(batch, observations)``. This matches
-    the current linear observation-operator contract while retaining variance
-    per observation.
+    model-grid ``(y, x, level)`` coordinates. ``values[channel]`` has shape
+    ``(batch, observations)``. ``variances`` is optional; when present it must
+    contain every channel and each array is broadcast to the corresponding
+    values shape. Archives omit all variance keys when no genuine
+    per-observation estimates are available.
     """
 
     metadata: ObservationMetadata
     locations: Mapping[int, np.ndarray]
     values: Mapping[int, np.ndarray]
-    variances: Mapping[int, np.ndarray]
+    variances: Mapping[int, np.ndarray] | None = None
 
     def __post_init__(self) -> None:
-        for name, mapping in (
-            ("locations", self.locations),
-            ("values", self.values),
-            ("variances", self.variances),
-        ):
+        for name, mapping in (("locations", self.locations), ("values", self.values)):
             if any(
                 isinstance(key, (bool, np.bool_))
                 or not isinstance(key, (int, np.integer))
@@ -157,11 +154,22 @@ class PointObservationSet:
                 raise TypeError(f"{name} keys must be integer state-channel indices.")
         location_keys = {int(key) for key in self.locations}
         value_keys = {int(key) for key in self.values}
-        variance_keys = {int(key) for key in self.variances}
         if not location_keys:
             raise ValueError("A point observation set must contain at least one channel.")
-        if location_keys != value_keys or location_keys != variance_keys:
-            raise ValueError("locations, values, and variances must use identical channels.")
+        if location_keys != value_keys:
+            raise ValueError("locations and values must use identical channels.")
+        if self.variances is not None:
+            if any(
+                isinstance(key, (bool, np.bool_))
+                or not isinstance(key, (int, np.integer))
+                for key in self.variances
+            ):
+                raise TypeError("variances keys must be integer state-channel indices.")
+            variance_keys = {int(key) for key in self.variances}
+            if variance_keys != location_keys:
+                raise ValueError(
+                    "When present, point variances must include every observation channel."
+                )
         if min(location_keys) < 0:
             raise ValueError("Point-observation channel indices must be non-negative.")
 
@@ -172,7 +180,6 @@ class PointObservationSet:
         for channel in sorted(location_keys):
             locations = np.asarray(self.locations[channel], dtype=np.float32)
             values = np.asarray(self.values[channel], dtype=np.float32)
-            variances = np.asarray(self.variances[channel], dtype=np.float32)
             if locations.ndim != 2 or locations.shape[1] != 3:
                 raise ValueError(
                     f"locations[{channel}] must have shape (observations, 3)."
@@ -190,28 +197,30 @@ class PointObservationSet:
                 batch_size = values.shape[0]
             elif values.shape[0] != batch_size:
                 raise ValueError("All point-observation channels must share a batch size.")
-            try:
-                variances = np.broadcast_to(variances, values.shape).astype(
-                    np.float32, copy=True
-                )
-            except ValueError as exc:
-                raise ValueError(
-                    f"variances[{channel}] is not broadcastable to {values.shape}."
-                ) from exc
             if not np.all(np.isfinite(locations)) or not np.all(np.isfinite(values)):
                 raise ValueError(f"Point-observation channel {channel} must be finite.")
-            if not np.all(np.isfinite(variances)) or np.any(variances <= 0.0):
-                raise ValueError(
-                    f"Point-observation variances for channel {channel} must be "
-                    "finite and positive."
-                )
+            if self.variances is not None:
+                variances = np.asarray(self.variances[channel], dtype=np.float32)
+                try:
+                    variances = np.broadcast_to(variances, values.shape).astype(
+                        np.float32, copy=True
+                    )
+                except ValueError as exc:
+                    raise ValueError(
+                        f"variances[{channel}] is not broadcastable to {values.shape}."
+                    ) from exc
+                if not np.all(np.isfinite(variances)) or np.any(variances <= 0.0):
+                    raise ValueError(
+                        f"Point-observation variances for channel {channel} must be "
+                        "finite and positive."
+                    )
+                normalized_variances[channel] = variances
             normalized_locations[channel] = locations
             normalized_values[channel] = values
-            normalized_variances[channel] = variances
 
         self.locations = normalized_locations
         self.values = normalized_values
-        self.variances = normalized_variances
+        self.variances = normalized_variances if self.variances is not None else None
 
     @property
     def channels(self) -> tuple[int, ...]:
@@ -228,7 +237,8 @@ class PointObservationSet:
         for channel in self.channels:
             payload[f"locations_{channel}"] = self.locations[channel]
             payload[f"values_{channel}"] = self.values[channel]
-            payload[f"variances_{channel}"] = self.variances[channel]
+            if self.variances is not None:
+                payload[f"variances_{channel}"] = self.variances[channel]
         np.savez_compressed(Path(path), **payload)
 
     @classmethod
@@ -243,12 +253,19 @@ class PointObservationSet:
                 raise ValueError("channel_indices must be a non-empty rank-1 array.")
             locations = {}
             values = {}
-            variances = {}
+            variance_keys = [f"variances_{int(channel)}" for channel in channels]
+            present_variance_keys = [key for key in variance_keys if key in archive]
+            if present_variance_keys and len(present_variance_keys) != len(variance_keys):
+                raise ValueError(
+                    "Point archive variance keys must be present for every channel or omitted."
+                )
+            variances = {} if present_variance_keys else None
             for raw_channel in channels:
                 channel = int(raw_channel)
                 locations[channel] = np.asarray(archive[f"locations_{channel}"])
                 values[channel] = np.asarray(archive[f"values_{channel}"])
-                variances[channel] = np.asarray(archive[f"variances_{channel}"])
+                if variances is not None:
+                    variances[channel] = np.asarray(archive[f"variances_{channel}"])
         return cls(metadata, locations, values, variances)
 
 
@@ -258,15 +275,16 @@ class DenseObservationSet:
 
     ``values`` has shape ``(batch, y, x, channels)``. ``valid_mask`` may have
     that shape or a singleton channel dimension shared by every dense channel.
-    ``variances``, ``quality``, and ``observation_age_minutes`` may be scalar,
-    channel-wise, or any array broadcastable to the values shape. Quality is
-    dimensionless on ``[0, 1]``. Invalid pixels may contain NaNs and are
-    excluded by the mask.
+    ``variances`` is optional and is serialized only when genuine data-derived
+    relative variances are available. When present, it, ``quality``, and
+    ``observation_age_minutes`` may be scalar, channel-wise, or any array
+    broadcastable to the values shape. Quality is dimensionless on ``[0, 1]``.
+    Invalid pixels may contain NaNs and are excluded by the mask.
     """
 
     metadata: ObservationMetadata
     values: np.ndarray
-    variances: np.ndarray | float
+    variances: np.ndarray | float | None = None
     valid_mask: np.ndarray | None = None
     latitudes: np.ndarray | None = None
     longitudes: np.ndarray | None = None
@@ -291,15 +309,17 @@ class DenseObservationSet:
         if not np.all(np.isfinite(values[broadcast_valid_mask])):
             raise ValueError("Dense values must be finite wherever valid_mask is true.")
 
-        variances = np.asarray(self.variances, dtype=np.float32)
-        try:
-            broadcast_variances = np.broadcast_to(variances, values.shape)
-        except ValueError as exc:
-            raise ValueError("variances is not broadcastable to dense values.") from exc
-        if not np.all(np.isfinite(broadcast_variances[broadcast_valid_mask])):
-            raise ValueError("Dense variances must be finite at valid pixels.")
-        if np.any(broadcast_variances[broadcast_valid_mask] <= 0.0):
-            raise ValueError("Dense variances must be positive at valid pixels.")
+        variances = None
+        if self.variances is not None:
+            variances = np.asarray(self.variances, dtype=np.float32)
+            try:
+                broadcast_variances = np.broadcast_to(variances, values.shape)
+            except ValueError as exc:
+                raise ValueError("variances is not broadcastable to dense values.") from exc
+            if not np.all(np.isfinite(broadcast_variances[broadcast_valid_mask])):
+                raise ValueError("Dense variances must be finite at valid pixels.")
+            if np.any(broadcast_variances[broadcast_valid_mask] <= 0.0):
+                raise ValueError("Dense variances must be positive at valid pixels.")
 
         quality = None
         if self.quality is not None:
@@ -362,9 +382,10 @@ class DenseObservationSet:
             "kind": np.asarray(ObservationKind.DENSE.value),
             "metadata_json": np.asarray(json.dumps(self.metadata.to_dict(), sort_keys=True)),
             "values": self.values,
-            "variances": np.asarray(self.variances, dtype=np.float32),
             "valid_mask": self.valid_mask,
         }
+        if self.variances is not None:
+            payload["variances"] = np.asarray(self.variances, dtype=np.float32)
         if self.latitudes is not None:
             payload["latitudes"] = self.latitudes
             payload["longitudes"] = self.longitudes
@@ -388,7 +409,11 @@ class DenseObservationSet:
             result = cls(
                 metadata=metadata,
                 values=np.asarray(archive["values"]),
-                variances=np.asarray(archive["variances"]),
+                variances=(
+                    np.asarray(archive["variances"])
+                    if "variances" in archive
+                    else None
+                ),
                 valid_mask=np.asarray(archive["valid_mask"]),
                 latitudes=latitudes,
                 longitudes=longitudes,

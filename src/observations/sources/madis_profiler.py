@@ -32,7 +32,6 @@ from ._normalization import pressure_normalization_stats
 from ._point_common import (
     nearest_time_key,
     normalized_point_arrays,
-    resolve_default_variance,
 )
 from ._madis_archive import (
     download_hourly_archive,
@@ -221,9 +220,6 @@ def prepare_madis_profiler_observations(
     tolerance = float(config.options.get("maximum_height_difference_m", 300.0))
     if tolerance <= 0:
         raise ValueError("MADIS profiler maximum_height_difference_m must be positive.")
-    default_variance = resolve_default_variance(
-        config.default_variance, label="MADIS profiler"
-    )
 
     analysis = as_utc(analysis_time)
     profiles = _read_nearest_profiles(asset.paths, analysis, config)
@@ -286,7 +282,6 @@ def prepare_madis_profiler_observations(
         raise ValueError("No QC-passing MADIS profiler winds mapped to model levels.")
 
     normalized_values: dict[int, np.ndarray] = {}
-    normalized_variances: dict[int, np.ndarray] = {}
     with xr.open_dataset(normalization_path) as normalization:
         for channel, physical_values in values.items():
             variable, level_index = pressure_channel_components(channel)
@@ -294,13 +289,10 @@ def prepare_madis_profiler_observations(
                 normalization, variable, level_index
             )
             array = np.asarray(physical_values, dtype=np.float32)
-            normalized_values[channel], normalized_variances[channel] = (
-                normalized_point_arrays(
-                    array,
-                    mean,
-                    standard_deviation,
-                    default_variance,
-                )
+            normalized_values[channel] = normalized_point_arrays(
+                array,
+                mean,
+                standard_deviation,
             )
     metadata = ObservationMetadata(
         source_id=config.source_id,
@@ -336,7 +328,7 @@ def prepare_madis_profiler_observations(
         metadata=metadata,
         locations={key: np.asarray(value, dtype=np.float32) for key, value in locations.items()},
         values=normalized_values,
-        variances=normalized_variances,
+        variances=None,
     )
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)

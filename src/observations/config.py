@@ -55,7 +55,7 @@ class ObservationSourceConfig:
     representation: ObservationKind
     enabled: bool = True
     required: bool = False
-    default_variance: float | None = None
+    variance_scale: float | None = None
     guidance_scale: float = 1.0
     assimilation_window: AssimilationWindowConfig = field(
         default_factory=AssimilationWindowConfig
@@ -76,13 +76,13 @@ class ObservationSourceConfig:
                     f"Unsupported observation representation {representation!r}."
                 ) from exc
             object.__setattr__(self, "representation", representation)
-        if self.default_variance is not None:
-            variance = float(self.default_variance)
+        if self.variance_scale is not None:
+            variance = float(self.variance_scale)
             if not math.isfinite(variance) or variance <= 0.0:
                 raise ValueError(
-                    "default_variance must be finite and positive when supplied."
+                    "variance_scale must be finite and positive when supplied."
                 )
-            object.__setattr__(self, "default_variance", variance)
+            object.__setattr__(self, "variance_scale", variance)
         guidance_scale = float(self.guidance_scale)
         if not math.isfinite(guidance_scale) or guidance_scale < 0.0:
             raise ValueError("guidance_scale must be finite and non-negative.")
@@ -99,7 +99,7 @@ class ObservationSourceConfig:
             "representation": self.representation.value,
             "enabled": self.enabled,
             "required": self.required,
-            "default_variance": self.default_variance,
+            "variance_scale": self.variance_scale,
             "guidance_scale": self.guidance_scale,
             "assimilation_window": self.assimilation_window.to_dict(),
             "options": dict(self.options),
@@ -117,7 +117,7 @@ class ObservationSourceConfig:
             representation=ObservationKind(str(values["representation"])),
             enabled=bool(values.get("enabled", True)),
             required=bool(values.get("required", False)),
-            default_variance=values.get("default_variance"),
+            variance_scale=values.get("variance_scale"),
             guidance_scale=values.get("guidance_scale", 1.0),
             assimilation_window=AssimilationWindowConfig.from_dict(
                 values.get("assimilation_window")

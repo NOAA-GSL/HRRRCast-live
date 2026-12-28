@@ -30,7 +30,6 @@ from ._normalization import pressure_normalization_stats
 from ._point_common import (
     nearest_time_key,
     normalized_point_arrays,
-    resolve_default_variance,
 )
 from ._madis_archive import (
     download_hourly_archive,
@@ -309,9 +308,6 @@ def prepare_madis_radiosonde_observations(
     variables = tuple(str(value) for value in config.options.get("variables", ()))
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported MADIS radiosonde variables: {variables}.")
-    default_variance = resolve_default_variance(
-        config.default_variance, label="MADIS radiosonde"
-    )
     max_gap_hpa = float(config.options.get("maximum_interpolation_gap_hpa", 100.0))
     if not np.isfinite(max_gap_hpa) or max_gap_hpa <= 0:
         raise ValueError("maximum_interpolation_gap_hpa must be positive.")
@@ -332,7 +328,6 @@ def prepare_madis_radiosonde_observations(
     observation_times: dict[int, list[str]] = {}
     with xr.open_dataset(normalization_path) as normalization:
         normalized_values: dict[int, np.ndarray] = {}
-        normalized_variances: dict[int, np.ndarray] = {}
         for record_index, record in enumerate(soundings):
             if not inside[record_index]:
                 continue
@@ -381,13 +376,10 @@ def prepare_madis_radiosonde_observations(
                 normalization, variable, level_index
             )
             values = np.asarray(values_list, dtype=np.float32)
-            normalized_values[channel], normalized_variances[channel] = (
-                normalized_point_arrays(
-                    values,
-                    mean,
-                    standard_deviation,
-                    default_variance,
-                )
+            normalized_values[channel] = normalized_point_arrays(
+                values,
+                mean,
+                standard_deviation,
             )
 
     if not physical_values:
@@ -424,7 +416,7 @@ def prepare_madis_radiosonde_observations(
         metadata=metadata,
         locations=point_locations,
         values=normalized_values,
-        variances=normalized_variances,
+        variances=None,
     )
     observations.save_npz(output_path)
     return observations

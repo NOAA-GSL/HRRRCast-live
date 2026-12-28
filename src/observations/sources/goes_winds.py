@@ -34,7 +34,6 @@ from ..schema import (
 )
 from ._availability import availability_cutoff, publication_time
 from ._normalization import pressure_normalization_stats
-from ._point_common import resolve_default_variance
 from .goes import operational_satellite, satellite_from_path, scan_start_from_path
 
 
@@ -428,9 +427,6 @@ def prepare_goes_winds_observations(
     maximum_difference = float(config.options.get("maximum_pressure_difference_hpa", 35.0))
     if not np.isfinite(maximum_difference) or maximum_difference <= 0:
         raise ValueError("maximum_pressure_difference_hpa must be positive.")
-    default_variance = resolve_default_variance(
-        config.default_variance, label="GOES winds"
-    )
 
     vectors = _read_vectors(asset, analysis_time, config)
     target_latitudes, target_longitudes = load_hrrr_grid(hrrr_grid_path)
@@ -452,7 +448,6 @@ def prepare_goes_winds_observations(
     }
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
-    variances: dict[int, np.ndarray] = {}
     channel_bands: dict[str, list[int]] = {}
     channel_times: dict[str, list[str]] = {}
     channel_pressures: dict[str, list[float]] = {}
@@ -476,11 +471,6 @@ def prepare_goes_winds_observations(
                 values[channel] = (
                     (physical[variable][selected] - mean) / standard_deviation
                 )[None, :].astype(np.float32)
-                variances[channel] = np.full(
-                    values[channel].shape,
-                    default_variance,
-                    dtype=np.float32,
-                )
                 key = str(channel)
                 channel_bands[key] = vectors["band"][selected].astype(int).tolist()
                 channel_times[key] = [
@@ -513,6 +503,6 @@ def prepare_goes_winds_observations(
             "normalization_file": str(normalization_path),
         },
     )
-    observations = PointObservationSet(metadata, locations, values, variances)
+    observations = PointObservationSet(metadata, locations, values, variances=None)
     observations.save_npz(output_path)
     return observations

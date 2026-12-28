@@ -68,7 +68,7 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         source_id="madis_acars",
         source_type="madis_acars",
         representation=ObservationKind.POINT,
-        default_variance=0.2,
+        variance_scale=0.2,
         assimilation_window=AssimilationWindowConfig(40, 20),
         options=options,
     )
@@ -296,10 +296,8 @@ class MadisAcarsTest(unittest.TestCase):
                 atol=1e-4,
             )
 
-            np.testing.assert_allclose(result.variances[60 + level_index_900], [[0.2]])
-            np.testing.assert_allclose(result.variances[level_index_900], [[0.2]])
-            np.testing.assert_allclose(result.variances[20 + level_index_900], [[0.2]])
-            np.testing.assert_allclose(result.variances[100 + level_index_900], [[0.2]])
+            self.assertIsNone(result.variances)
+            self.assertIsNone(restored.variances)
             np.testing.assert_allclose(result.locations[level_index_900], [[0.0, 10.0, float(level_index_900)]])
 
             self.assertNotIn("tailNumber", result.metadata.attributes)

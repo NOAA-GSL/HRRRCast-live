@@ -50,7 +50,7 @@ from ..schema import (
 )
 from ._availability import availability_cutoff
 from ._normalization import pressure_normalization_stats
-from ._point_common import normalized_point_arrays, resolve_default_variance
+from ._point_common import normalized_point_arrays
 
 
 LOGGER = logging.getLogger(__name__)
@@ -965,10 +965,6 @@ def prepare_nexrad_vwp_observations(
     maximum_rms = float(config.options.get("maximum_rms_knots", 8.0))
     if maximum_height_difference <= 0.0 or maximum_rms <= 0.0:
         raise ValueError("NEXRAD VWP height tolerance and RMS threshold must be positive.")
-    default_variance = resolve_default_variance(
-        config.default_variance, label="NEXRAD VWP"
-    )
-
     analysis = as_utc(analysis_time)
     window_start = analysis - timedelta(minutes=config.assimilation_window.before_minutes)
     window_end = analysis + timedelta(minutes=config.assimilation_window.after_minutes)
@@ -1032,9 +1028,7 @@ def prepare_nexrad_vwp_observations(
                 )
                 physical_values.setdefault(channel, []).append(float(value))
                 rms_mps = level.rms_knots * _KNOTS_TO_METERS_PER_SECOND
-                rms_errors.setdefault(channel, []).append(
-                    float(rms_mps) if include_rms else 0.0
-                )
+                rms_errors.setdefault(channel, []).append(float(rms_mps))
                 observation_times.setdefault(channel, []).append(format_utc(profile.observation_time))
                 mapped_heights.setdefault(channel, []).append(level.height_msl_m)
                 rms_values.setdefault(channel, []).append(level.rms_knots)
@@ -1043,7 +1037,7 @@ def prepare_nexrad_vwp_observations(
         raise ValueError("No QC-passing NEXRAD VWP winds mapped to configured model levels.")
 
     normalized_values: dict[int, np.ndarray] = {}
-    normalized_variances: dict[int, np.ndarray] = {}
+    normalized_variances: dict[int, np.ndarray] | None = {} if include_rms else None
     with xr.open_dataset(normalization_path) as normalization:
         for channel, values_list in physical_values.items():
             variable, level_index = pressure_channel_components(channel)
@@ -1052,14 +1046,17 @@ def prepare_nexrad_vwp_observations(
             )
             values = np.asarray(values_list, dtype=np.float32)
             channel_rms = np.asarray(rms_errors[channel], dtype=np.float32)
-            normalized_values[channel], normalized_variances[channel] = (
-                normalized_point_arrays(
-                    values, mean, standard_deviation, default_variance
-                )
+            normalized_values[channel] = normalized_point_arrays(
+                values, mean, standard_deviation
             )
-            normalized_variances[channel] += np.square(
-                channel_rms / standard_deviation
-            )[None, :].astype(np.float32)
+            if normalized_variances is not None:
+                rms_variance = np.square(channel_rms / standard_deviation)[
+                    None, :
+                ].astype(np.float32)
+                if np.any(~np.isfinite(rms_variance)) or np.any(rms_variance <= 0.0):
+                    normalized_variances = None
+                else:
+                    normalized_variances[channel] = rms_variance
 
     metadata = ObservationMetadata(
         source_id=config.source_id,
@@ -1084,6 +1081,13 @@ def prepare_nexrad_vwp_observations(
             "maximum_height_difference_m": maximum_height_difference,
             "maximum_rms_knots": maximum_rms,
             "include_rms_in_variance": include_rms,
+            "variance_interpretation": (
+                "normalized_fit_rms_squared"
+                if normalized_variances is not None
+                else "omitted_no_strictly_positive_rms_variance"
+                if include_rms
+                else "omitted_by_configuration"
+            ),
             "variables": list(variables),
             "observation_times": {str(key): value for key, value in observation_times.items()},
             "native_heights_msl_m": {str(key): value for key, value in mapped_heights.items()},

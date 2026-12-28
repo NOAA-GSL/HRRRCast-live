@@ -114,6 +114,21 @@ class ObservationSchemaTest(unittest.TestCase):
         np.testing.assert_array_equal(restored.values[2], observations.values[2])
         np.testing.assert_array_equal(restored.variances[2], observations.variances[2])
 
+    def test_point_npz_omits_unavailable_variances(self) -> None:
+        observations = PointObservationSet(
+            metadata=self.metadata,
+            locations={2: np.asarray([[1.5, 3.0, 0.5]], dtype=np.float32)},
+            values={2: np.asarray([[0.25]], dtype=np.float32)},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "point_obs.npz"
+            observations.save_npz(path)
+            with np.load(path, allow_pickle=False) as archive:
+                self.assertFalse(any(key.startswith("variances_") for key in archive.files))
+            restored = PointObservationSet.load_npz(path)
+
+        self.assertIsNone(restored.variances)
+
     def test_dense_npz_round_trip_preserves_mask(self) -> None:
         values = np.arange(24, dtype=np.float32).reshape(1, 2, 3, 4)
         mask = np.ones((1, 2, 3, 1), dtype=bool)
@@ -152,6 +167,20 @@ class ObservationSchemaTest(unittest.TestCase):
                 variances=0.0,
             )
 
+    def test_dense_npz_omits_unavailable_variances(self) -> None:
+        observations = DenseObservationSet(
+            metadata=self.metadata,
+            values=np.zeros((1, 2, 2, 1), dtype=np.float32),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dense_obs.npz"
+            observations.save_npz(path)
+            with np.load(path, allow_pickle=False) as archive:
+                self.assertNotIn("variances", archive.files)
+            restored = DenseObservationSet.load_npz(path)
+
+        self.assertIsNone(restored.variances)
+
 
 class ObservationConfigTest(unittest.TestCase):
     def test_default_configuration_is_valid(self) -> None:
@@ -167,6 +196,7 @@ class ObservationConfigTest(unittest.TestCase):
 
         self.assertTrue(goes.enabled)
         self.assertEqual(goes.representation.value, "dense")
+        self.assertEqual(goes.variance_scale, 0.2)
         self.assertEqual(goes.guidance_scale, 0.1)
         self.assertEqual(goes.options["bands"], list(range(7, 17)))
         self.assertTrue(mrms.enabled)
@@ -269,6 +299,24 @@ class ObservationConfigTest(unittest.TestCase):
             }
         )
         self.assertEqual(source.guidance_scale, 1.0)
+
+    def test_variance_scale_is_serialized_and_must_be_positive(self) -> None:
+        base = {
+            "source_id": "test",
+            "source_type": "test",
+            "representation": "point",
+        }
+        source = ObservationSourceConfig.from_dict(
+            {**base, "variance_scale": 0.25}
+        )
+        self.assertEqual(source.variance_scale, 0.25)
+        self.assertEqual(source.to_dict()["variance_scale"], 0.25)
+        for invalid_scale in (0.0, -0.1, float("inf"), float("nan")):
+            with self.subTest(variance_scale=invalid_scale):
+                with self.assertRaisesRegex(ValueError, "variance_scale"):
+                    ObservationSourceConfig.from_dict(
+                        {**base, "variance_scale": invalid_scale}
+                    )
 
     def test_guidance_scale_must_be_non_negative_and_finite(self) -> None:
         base = {
@@ -572,6 +620,7 @@ class MrmsQpeSourceTest(unittest.TestCase):
         )
         self.assertEqual(observations.metadata.attributes["variable"], "APCP")
         self.assertEqual(observations.metadata.attributes["transform"], "log1p")
+        self.assertIsNone(observations.variances)
 
 
 class MadisRadiosondeSourceTest(unittest.TestCase):
@@ -588,7 +637,7 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
                 "representation": "point",
                 "enabled": True,
                 "required": False,
-                "default_variance": 0.1,
+                "variance_scale": 0.1,
                 "assimilation_window": {
                     "before_minutes": before_minutes,
                     "after_minutes": 0,
@@ -689,7 +738,7 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
             self.assertIn(channel_1000, observations.channels)
             np.testing.assert_allclose(observations.values[channel_900], [[0.0]])
             np.testing.assert_allclose(observations.values[channel_1000], [[5.0]])
-            np.testing.assert_allclose(observations.variances[channel_900], [[0.1]])
+            self.assertIsNone(observations.variances)
             self.assertTrue(output_path.is_file())
             self.assertNotIn(3 * 20 + MODEL_PRESSURE_LEVELS.index(800), observations.channels)
 
@@ -764,7 +813,7 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
             expected_1000 = 0.622 * 19.179969 / (1000.0 - 0.378 * 19.179969)
             np.testing.assert_allclose(observations.values[channel_900], [[expected_900]], rtol=1e-5)
             np.testing.assert_allclose(observations.values[channel_1000], [[expected_1000]], rtol=1e-5)
-            np.testing.assert_allclose(observations.variances[channel_900], [[0.1]])
+            self.assertIsNone(observations.variances)
             self.assertEqual(
                 observations.metadata.attributes["physical_units"]["SPFH"],
                 "kg kg-1",
@@ -792,7 +841,7 @@ class MetarSourceTest(unittest.TestCase):
             source_type="awc_metar",
             representation=ObservationKind.POINT,
             enabled=True,
-            default_variance=0.1,
+            variance_scale=0.1,
             assimilation_window=AssimilationWindowConfig(
                 before_minutes=75,
                 after_minutes=after_minutes,
@@ -1094,12 +1143,8 @@ class MetarSourceTest(unittest.TestCase):
         self.assertAlmostEqual(
             float(restored.values[133][0, 0]), expected_visibility, places=5
         )
-        self.assertAlmostEqual(
-            float(restored.variances[133][0, 0]),
-            0.1,
-            places=7,
-        )
-        self.assertAlmostEqual(float(restored.variances[123][0, 0]), 0.1)
+        self.assertIsNone(observations.variances)
+        self.assertIsNone(restored.variances)
         self.assertEqual(
             restored.metadata.attributes["station_ids_by_channel"]["123"],
             ["KAAA"],

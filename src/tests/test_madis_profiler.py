@@ -28,7 +28,7 @@ def config() -> ObservationSourceConfig:
     return ObservationSourceConfig(
         source_id="madis_profiler", source_type="madis_profiler",
         representation=ObservationKind.POINT,
-        default_variance=0.2,
+        variance_scale=0.2,
         assimilation_window=AssimilationWindowConfig(60, 0),
         options={
             "dataset_path": "LDAD/profiler/netCDF", "variables": ["UGRD", "VGRD"],

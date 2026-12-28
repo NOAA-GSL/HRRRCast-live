@@ -362,8 +362,6 @@ def prepare_goes_observations(
     """Regrid and normalize one ABI scan into a dense GOES NPZ artifact."""
     if config.source_type != "goes_abi":
         raise ValueError("GOES preparation requires source_type='goes_abi'.")
-    if config.default_variance is None:
-        raise ValueError("GOES configuration must define default_variance.")
     if not asset.path.is_file():
         raise FileNotFoundError(f"GOES scan does not exist: {asset.path}.")
     analysis_time_naive = _as_utc_naive(analysis_time)
@@ -482,7 +480,7 @@ def prepare_goes_observations(
     observations = DenseObservationSet(
         metadata=metadata,
         values=values,
-        variances=np.asarray(config.default_variance, dtype=np.float32),
+        variances=None,
         valid_mask=valid_mask,
         latitudes=hrrr_latitudes,
         longitudes=hrrr_longitudes,

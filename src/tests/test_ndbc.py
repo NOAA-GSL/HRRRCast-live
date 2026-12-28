@@ -74,7 +74,7 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         source_id="ndbc",
         source_type="ndbc",
         representation=ObservationKind.POINT,
-        default_variance=0.2,
+        variance_scale=0.2,
         assimilation_window=AssimilationWindowConfig(20, 20),
         options=options,
     )
@@ -315,7 +315,7 @@ class NdbcTest(unittest.TestCase):
             self.assertEqual(len(payload["reports"]), 1)
             self.assertFalse(any("/realtime2/" in url for url in requested))
 
-    def test_prepare_normalizes_variances_projects_and_maps_pres(self) -> None:
+    def test_prepare_normalizes_projects_and_maps_pressure(self) -> None:
         station = {"station_id": "41001", "latitude": 34.7, "longitude": -72.7}
         standard = parse_ndbc_realtime(STANDARD_DATA, station)
         explicit = parse_ndbc_realtime(EXPLICIT_SLP_DATA, station)
@@ -361,8 +361,8 @@ class NdbcTest(unittest.TestCase):
             # The nearest 41001 report is 5 m/s from 90 degrees (u=-5), while
             # 41002 is 10 m/s from 270 degrees (u=+10); normalize by std=2.
             np.testing.assert_allclose(result.values[124], [[-2.5, 5.0]], atol=1e-6)
-            np.testing.assert_allclose(result.variances[123], [[0.2, 0.2]])
-            np.testing.assert_allclose(result.variances[121], [[0.2, 0.2]])
+            self.assertIsNone(result.variances)
+            self.assertIsNone(restored.variances)
             np.testing.assert_allclose(
                 result.locations[121],
                 [[10.25, 20.5, 20.0], [11.5, 21.75, 20.0]],
@@ -375,21 +375,7 @@ class NdbcTest(unittest.TestCase):
             )
             self.assertIn("observation times but not receipt times", attributes["causality_note"])
 
-    def test_prepare_rejects_missing_default_variance_and_source_shape(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
-            directory = Path(directory_name)
-            asset = _write_cache(directory / "ndbc.json", [])
-            bad = replace(_config(), default_variance=None)
-            with self.assertRaisesRegex(ValueError, "define default_variance"):
-                prepare_ndbc_observations(
-                    asset,
-                    ANALYSIS_TIME,
-                    directory / "grid.npz",
-                    directory / "normalization.nc",
-                    directory / "output.npz",
-                    bad,
-                )
-
+    def test_prepare_rejects_wrong_source_shape(self) -> None:
         wrong = ObservationSourceConfig(
             source_id="ndbc",
             source_type="ndbc",

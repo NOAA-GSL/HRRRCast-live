@@ -31,7 +31,7 @@ def config(
 ) -> ObservationSourceConfig:
     return ObservationSourceConfig(
         source_id="ascat", source_type="ascat", representation=ObservationKind.POINT,
-        default_variance=0.2,
+        variance_scale=0.2,
         assimilation_window=AssimilationWindowConfig(180, 0),
         options={
             "short_names": ["ASCATB-L2-25km", "ASCATC-L2-25km"],
@@ -149,7 +149,7 @@ class AscatTest(unittest.TestCase):
             )
             np.testing.assert_allclose(observations.values[124], [[-5.0, 0.0]], atol=1e-6)
             np.testing.assert_allclose(observations.values[125], [[0.0, 4.0]], atol=1e-6)
-            np.testing.assert_allclose(observations.variances[124], [[0.2, 0.2]])
+            self.assertIsNone(observations.variances)
             self.assertTrue(output.is_file())
 
     def test_prepare_reports_no_vectors_in_domain_as_unavailable(self) -> None:

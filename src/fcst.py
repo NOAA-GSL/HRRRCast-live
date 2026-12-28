@@ -275,6 +275,21 @@ class ForecastModel:
             raise
 
 
+def _require_variance_scale(source) -> float:
+    """Return an enabled source's finite positive assimilation variance scale."""
+    if source.variance_scale is None:
+        raise ValueError(
+            f"Enabled observation source {source.source_id!r} must define variance_scale."
+        )
+    scale = float(source.variance_scale)
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError(
+            f"Observation source {source.source_id!r} variance_scale must be "
+            "finite and positive."
+        )
+    return scale
+
+
 class WeatherForecaster:
     """Handles the forecasting pipeline."""
 
@@ -1354,11 +1369,12 @@ class WeatherForecaster:
         num_goes_channels = 10
         nlat, nlon = self.input_shape[1], self.input_shape[2]
         goes_config = observation_config.get_source("goes_abi")
-        goes_variance = goes_config.default_variance or 0.2
+        goes_variance = 1.0
         goes_mask = tf.zeros_like(model_input[..., :1], dtype=tf.float32)
 
         if not goes_config.enabled:
             return None, goes_mask, goes_variance
+        goes_variance = _require_variance_scale(goes_config)
 
         goes_path = os.path.join(base_dir, date_str, "goes_abi_obs.npz")
         if not os.path.exists(goes_path):
@@ -1404,9 +1420,6 @@ class WeatherForecaster:
         )
         x_goes = tf.where(goes_valid_mask, raw_x_g, tf.zeros_like(raw_x_g))
         goes_mask = tf.cast(goes_valid_mask, tf.float32)
-        goes_variance = tf.convert_to_tensor(
-            goes_observations.variances, dtype=tf.float32
-        )
         logger.info(
             "Loaded GOES guidance from %s using scan %s.",
             goes_path,
@@ -1437,9 +1450,9 @@ class WeatherForecaster:
             mrms_config = observation_config.get_source(source_id)
         except KeyError:
             return None, mrms_mask, mrms_variance, None
-        mrms_variance = mrms_config.default_variance or mrms_variance
         if not mrms_config.enabled:
             return None, mrms_mask, mrms_variance, None
+        mrms_variance = _require_variance_scale(mrms_config)
         if (
             mrms_config.source_type != source_type
             or mrms_config.representation is not ObservationKind.DENSE
@@ -1511,7 +1524,15 @@ class WeatherForecaster:
             )
             return None, mrms_mask, mrms_variance, None
 
-        broadcast_variances = np.broadcast_to(observations.variances, values.shape)
+        if observations.variances is None:
+            broadcast_variances = np.full(
+                values.shape, mrms_variance, dtype=np.float32
+            )
+        else:
+            broadcast_variances = (
+                np.broadcast_to(observations.variances, values.shape)
+                * np.float32(mrms_variance)
+            ).astype(np.float32)
         valid_variances = broadcast_variances[valid_mask]
         if not np.all(np.isfinite(valid_variances)) or np.any(valid_variances <= 0.0):
             raise ValueError(
@@ -1631,7 +1652,8 @@ class WeatherForecaster:
             )
 
             # Load every enabled canonical point source. Each archive carries
-            # aligned locations, normalized values, and per-observation variances.
+            # aligned locations and normalized values, with optional genuine
+            # per-observation relative variances.
             point_paths = []
             station_location_sets = []
             observation_sets = []
@@ -1642,6 +1664,7 @@ class WeatherForecaster:
             for source in observation_config.enabled_sources:
                 if source.representation is not ObservationKind.POINT:
                     continue
+                variance_scale = _require_variance_scale(source)
                 point_path = os.path.join(
                     args.base_dir,
                     date_str,
@@ -1703,19 +1726,29 @@ class WeatherForecaster:
                 source_guidance_scales = {}
                 for channel in observations.channels:
                     values = observations.values[channel]
-                    variances = observations.variances[channel]
+                    stored_variances = (
+                        observations.variances[channel]
+                        if observations.variances is not None
+                        else None
+                    )
                     if values.shape[0] == 1 and model_batch > 1:
                         values = np.broadcast_to(
                             values, (model_batch, values.shape[1])
-                        ).copy()
-                        variances = np.broadcast_to(
-                            variances, values.shape
                         ).copy()
                     elif values.shape[0] != model_batch:
                         raise ValueError(
                             f"Point archive {point_path} has batch size "
                             f"{values.shape[0]}; expected {model_batch}."
                         )
+                    if stored_variances is None:
+                        variances = np.full(
+                            values.shape, variance_scale, dtype=np.float32
+                        )
+                    else:
+                        variances = (
+                            np.broadcast_to(stored_variances, values.shape)
+                            * np.float32(variance_scale)
+                        ).astype(np.float32)
                     source_values[channel] = values
                     source_variances[channel] = variances
                     source_guidance_scales[channel] = np.full(

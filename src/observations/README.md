@@ -91,7 +91,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
       "representation": "dense",
       "enabled": true,
       "required": false,
-      "default_variance": 0.2,
+      "variance_scale": 0.2,
       "guidance_scale": 0.1,
       "assimilation_window": {
         "before_minutes": 15,
@@ -112,12 +112,12 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | `representation` | Either `dense` for a gridded field or `point` for sparse observations. |
 | `enabled` | Whether the source is processed by default and considered by the forecast. Use one or more `--source` arguments to override the default CLI selection. |
 | `required` | If true, missing prepared data causes DA to fail. If false, the source is skipped with a warning. |
-| `default_variance` | Positive observation-error **variance**, in the same normalized/model space as the prepared values. Point sources apply this scalar to every prepared variable and observation. Dense preparation may store spatially varying variances instead. |
+| `variance_scale` | Positive assimilation-time multiplier for observation-error variance. When an archive has genuine data-derived relative variances, the forecast multiplies them by this scale; otherwise this scale is the source's uniform variance. Preparation never writes this configured value into NPZ files. |
 | `guidance_scale` | Non-negative multiplier for this source's SDA likelihood guidance. Point-source scales multiply the per-observation density correction; dense-source scales multiply the dense residual gradient. Set to `0` to disable guidance without disabling preparation. Defaults to `1.0` when omitted. |
 | `assimilation_window` | Allowed observation-valid-time minutes before and after analysis time. |
 | `options` | Source-specific, JSON-serializable settings. |
 
-Validation rejects unsupported schema versions, duplicate IDs, negative windows, non-positive variances, negative or non-finite guidance scales, and non-JSON-serializable options.
+Validation rejects unsupported schema versions, duplicate IDs, negative windows, non-positive variance scales, negative or non-finite guidance scales, and non-JSON-serializable options.
 
 ### GOES options
 
@@ -176,20 +176,20 @@ All canonical archives have `schema_version`, `kind`, and JSON metadata fields. 
 - `normalized`
 - source-specific, JSON-serializable `attributes`
 
-Naive datetimes are interpreted as UTC when serialized. Prepared observations used by the forecast must be in normalized model space; variances must be in that same space.
+Naive datetimes are interpreted as UTC when serialized. Prepared observations used by the forecast must be in normalized model space. Optional stored variances must be genuine per-observation estimates or relative variance factors derived from the observation dataset, not configured fallback values.
 
 ### Dense observations
 
 `DenseObservationSet` stores:
 
 - `values`: float32 `(batch, y, x, channels)`
-- `variances`: scalar, per-channel, or another shape broadcastable to `values`
+- optional `variances`: genuine data-derived scalar, per-channel, or another shape broadcastable to `values`
 - `valid_mask`: boolean and broadcastable to `values`; GOES uses `(batch, y, x, 1)`
 - optional `latitudes` and `longitudes`: matching `(y, x)` arrays
 - optional `quality`: scalar, per-channel, or broadcastable to `values`, bounded by `[0, 1]`
 - optional `observation_age_minutes`: scalar or broadcastable to `values`
 
-Values and variances must be finite at valid pixels, and valid-pixel variances must be positive. Invalid values may be NaN. The GOES forecast adapter replaces invalid values with zero before passing guidance to the model.
+Values must be finite at valid pixels. When variances are present, they must be finite and positive at valid pixels. Invalid values may be NaN. The GOES forecast adapter replaces invalid values with zero before passing guidance to the model.
 
 ### Point observations
 
@@ -197,11 +197,11 @@ Values and variances must be finite at valid pixels, and valid-pixel variances m
 
 - `locations[channel]`: `(observations, 3)` fractional model-grid coordinates `(y, x, level)`
 - `values[channel]`: `(batch, observations)`
-- `variances[channel]`: broadcastable to `(batch, observations)`
+- optional `variances[channel]`: genuine data-derived values broadcastable to `(batch, observations)`
 
-Channel indices must be non-negative integers. Every channel must have matching locations, values, and positive variances, and all channels must share a batch size.
+Channel indices must be non-negative integers. Every channel must have matching locations and values, and all channels must share a batch size. If variances are present, every channel must have finite positive variances; otherwise all variance arrays are omitted from the archive.
 
-METAR, MADIS radiosonde, MADIS mesonet, MADIS ACARS, MADIS maritime, MADIS profiler, NDBC, NEXRAD VWP, ASCAT, and GOES winds are canonical point sources enabled by default. The forecast generically loads `<source_id>_obs.npz` for every enabled point source, validates its source ID, analysis time, normalization flag, channels, and batch size, then merges locations, values, and stored per-observation variances before constructing the selected observation operator (`index`, `interp`, or `neighborhood`) and corresponding adjoint.
+METAR, MADIS radiosonde, MADIS mesonet, MADIS ACARS, MADIS maritime, MADIS profiler, NDBC, NEXRAD VWP, ASCAT, and GOES winds are canonical point sources enabled by default. The forecast generically loads `<source_id>_obs.npz` for every enabled point source, validates its source ID, analysis time, normalization flag, channels, and batch size, then applies the configured `variance_scale`. Genuine stored per-observation relative variances, when available, multiply that scale. The forecast then merges the source arrays before constructing the selected observation operator (`index`, `interp`, or `neighborhood`) and corresponding adjoint.
 
 ## NOAA AWC METAR processing
 
@@ -227,7 +227,7 @@ The AWC Data API retains only the previous 30 days. When an uncached analysis fa
 4. Converts AWC `visib` and IEM `vsby` from statute miles to metres. Capped values such as AWC `10+` are retained at their reported lower bound, then transformed with `log(1 + VIS)` to match the model visibility channel.
 5. Projects station latitude/longitude directly into HRRR's Lambert conformal coordinate system and converts projected distance to fractional `(y, x)` grid coordinates. Stations outside the rectangular HRRR domain are rejected; coordinates inside the domain are not rounded or snapped to grid points.
 6. Normalizes `T2M`, `D2M`, `UGRD10M`, `VGRD10M`, available `MSLMA`, and transformed `VIS` with the training statistics.
-7. Assigns the source's normalized-space `default_variance` to every retained variable and observation.
+7. Omits variances because the feed does not provide a genuine error variance for every retained observation; the forecast applies `variance_scale` at assimilation time.
 8. Writes station IDs, per-channel observation/receipt times, fractional grid coordinates, and API provenance in canonical metadata.
 
 Surface channel indices are derived from each configured variable name using the canonical model layout in `observations/channels.py`; observation-source configuration does not duplicate or override that mapping. `options.surface_level` controls the vertical coordinate assigned to surface observations.
@@ -448,14 +448,14 @@ Cached size-matching files are reused. New downloads use `.part` files, size che
 4. Regrids reflectivity, coverage, and quality to the exact HRRR model grid.
 5. Applies the minimum quality threshold and deterministic clear-air thinning.
 6. Normalizes reflectivity with the training `REFC` mean and standard deviation.
-7. Inflates normalized-space observation variance as quality decreases.
+7. When an observed RQI grid is available, stores a relative per-cell variance that increases as quality decreases. Configured fallback quality does not create a variance array.
 8. Stores values, validity, RQI/fallback quality, observation age, coordinates, and source/publication provenance in one canonical dense NPZ.
 
 ### 3. Forecast consumption
 
-MRMS constrains the model's existing `REFC` surface channel; it is not appended to the GOES prior channels and is not converted to station geometry. The forecast loads its dense values, validity mask, and quality-adjusted per-cell variance, then computes a colocated Gaussian clean-state gradient only for `REFC`. That one-channel gradient is embedded into the complete joint state before the denoiser vector-Jacobian product. Missing or low-quality cells contribute exactly zero gradient, while valid no-echo cells guide `REFC` toward the configured clear-air floor.
+MRMS constrains the model's existing `REFC` surface channel; it is not appended to the GOES prior channels and is not converted to station geometry. The forecast loads its dense values and validity mask. It multiplies an observed-quality-derived relative per-cell variance by `variance_scale`, or uses `variance_scale` uniformly when no observed quality variance was stored, then computes a colocated Gaussian clean-state gradient only for `REFC`. That one-channel gradient is embedded into the complete joint state before the denoiser vector-Jacobian product. Missing or low-quality cells contribute exactly zero gradient, while valid no-echo cells guide `REFC` toward the configured clear-air floor.
 
-MRMS diffusion-variance inflation and guidance strength are currently hardcoded in the forecast guidance parameters. Because neighboring radar pixels have correlated errors, the scale is deliberately conservative; clear-air thinning and quality-aware variance remain active during preparation.
+Because neighboring radar pixels have correlated errors, `variance_scale` should be tuned conservatively; clear-air thinning and observed-quality-aware relative variance remain active during preparation.
 
 ## MRMS one-hour QPE processing
 
@@ -551,7 +551,7 @@ For a new raw format:
 1. Add `sources/<name>.py` with typed retrieval and preparation functions. Keep heavy optional imports inside the functions that need them.
 2. Parse source-specific settings from `ObservationSourceConfig.options`; validate required options early.
 3. Convert physical locations to fractional model-grid `(y, x, level)` coordinates and values to normalized model space.
-4. Write one canonical `PointObservationSet` archive to `<output_dir>/<YYYYMMDD>/<HH>/<source_id>_obs.npz`, including per-observation normalized-space variances.
+4. Write one canonical `PointObservationSet` archive to `<output_dir>/<YYYYMMDD>/<HH>/<source_id>_obs.npz`. Include normalized per-observation variances only when the dataset genuinely provides them; never materialize `variance_scale` into the archive.
 5. Add exports in `sources/__init__.py`.
 6. Add a `source_type` branch in both `../get_obs.py` and `../make_obs.py` (or refactor those `if` statements into a source-handler registry).
 7. Verify that the archive's channel indices target the forecast state correctly. No source-specific forecast adapter is needed for a canonical point source: `../fcst.py` loads and merges every enabled `PointObservationSet` generically.
@@ -563,7 +563,7 @@ Adding a configuration entry alone is not sufficient: retrieval and preparation 
 ### B. Add a dense source
 
 1. Implement retrieval and preparation in `sources/<name>.py`.
-2. Regrid to the exact model grid and write `DenseObservationSet` with a clear channel-order attribute, normalized values, valid mask, and normalized-space variance.
+2. Regrid to the exact model grid and write `DenseObservationSet` with a clear channel-order attribute, normalized values, and valid mask. Include normalized or relative per-cell variances only when they are genuinely derived from the dataset.
 3. Export the implementation and add retrieval/preparation dispatcher branches.
 4. Add a dense adapter in `../fcst.py`. Dense sources are not interchangeable automatically: GOES targets dedicated prior-network channels, while MRMS directly targets the existing `REFC` state channel.
 5. Define how the model consumes the channels. Adding a configuration entry alone cannot change the prior network's expected input channels.
@@ -613,7 +613,7 @@ def prepare_goes_observations(
 
 Other sources use equivalent source-specific APIs. For example, METAR uses `MetarAsset`, `download_metar_reports()`, `find_local_metar()`, `metar_asset_from_path()`, and `prepare_metar_observations()`. Local-discovery functions support normal preparation after a separate retrieval run, while the `*_asset_from_path()` helpers used by most point sources support `make_obs.py --raw_file`. GOES and MRMS instead construct explicit-path assets from filename metadata and related files directly in `make_obs.py`.
 
-Retrieval should preserve provenance, use a temporary file plus atomic rename, validate cached/downloaded assets, and honor the assimilation window. Preparation should validate dimensions and units, normalize values and variances consistently, populate metadata, save the canonical archive to `output_path` only after validation succeeds, and return the validated observation object for testing or immediate inspection.
+Retrieval should preserve provenance, use a temporary file plus atomic rename, validate cached/downloaded assets, and honor the assimilation window. Preparation should validate dimensions and units, normalize values and any genuine data-derived variances consistently, populate metadata, save the canonical archive to `output_path` only after validation succeeds, and return the validated observation object for testing or immediate inspection.
 
 ## Testing
 
@@ -644,9 +644,9 @@ For a new source, use an in-memory/fake object store for discovery tests and sma
 - **Wrong grid file:** an NPZ grid must contain matching rank-2 `lats` and `lons`; GRIB2 loading requires `pygrib`.
 - **Regridding dependency errors:** GOES and MRMS preparation require `xarray` and `xesmf`; downloading requires `s3fs`; MRMS decoding also requires `pygrib`.
 - **No valid MRMS cells:** verify sentinel values, target-grid overlap, `minimum_quality`, and RQI availability. Valid no echo is distinct from missing radar coverage.
-- **MRMS guidance is too strong:** reduce the hardcoded MRMS guidance scale, increase prepared variances, or increase spatial thinning after evaluating scientific impact. Dense guidance assumes diagonal errors even though neighboring radar pixels are correlated.
+- **MRMS guidance is too strong:** increase MRMS `variance_scale`, reduce `guidance_scale`, or increase spatial thinning after evaluating scientific impact. Dense guidance assumes diagonal errors even though neighboring radar pixels are correlated.
 - **Stale weights:** xESMF reuses the configured weight file based on its existence. Remove it or choose a new `--weights_file` when source/target grids or the regridding method change.
 - **GOES forecast shape errors:** the prepared grid, batch size, band order, and mask must match the model assumptions listed above.
-- **Point archive errors:** verify identical channel keys across locations, values, and variances; matching observation counts; a common batch size; and finite positive variances.
+- **Point archive errors:** verify identical channel keys across locations and values, matching observation counts, and a common batch size. If genuine variances are present, verify that every channel has finite positive values; otherwise omit every variance key.
 
 Use `--log_level DEBUG` on retrieval/preparation commands and inspect the metadata in the prepared NPZ when diagnosing provenance, scan time, normalization file, or regridding choices.

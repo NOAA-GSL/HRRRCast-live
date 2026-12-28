@@ -44,7 +44,7 @@ from ..schema import (
     parse_datetime,
 )
 from ._normalization import surface_normalization_stats
-from ._point_common import nearest_time_key, resolve_default_variance
+from ._point_common import nearest_time_key
 
 
 LOGGER = logging.getLogger(__name__)
@@ -745,9 +745,6 @@ def prepare_ndbc_observations(
     if not asset.path.is_file():
         raise FileNotFoundError(f"NDBC cache does not exist: {asset.path}.")
     variables, channels = _configured_variables(config)
-    default_variance = resolve_default_variance(
-        config.default_variance, label="NDBC"
-    )
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level) or surface_level < 0.0:
         raise ValueError("NDBC surface_level must be finite and non-negative.")
@@ -779,7 +776,6 @@ def prepare_ndbc_observations(
     physical = [_physical_values(report) for report in selected]
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
-    variances: dict[int, np.ndarray] = {}
     records_by_channel: dict[str, list[dict[str, Any]]] = {}
     with xr.open_dataset(normalization_path) as normalization:
         for variable in variables:
@@ -800,9 +796,6 @@ def prepare_ndbc_observations(
                 )
             ).astype(np.float32)
             values[channel] = ((raw_values - mean) / standard_deviation)[None, :].astype(np.float32)
-            variances[channel] = np.full(
-                values[channel].shape, default_variance, dtype=np.float32
-            )
             records_by_channel[str(channel)] = [
                 {
                     "station_id": str(selected[index]["station_id"]),
@@ -850,10 +843,10 @@ def prepare_ndbc_observations(
                 "NOAA NDBC standard-met PRES is sea-level pressure in hPa; "
                 "it is converted to Pa for MSLMA."
             ),
-            "variance_interpretation": "configured normalized-space default_variance",
+            "variance_interpretation": "omitted; configured at assimilation time",
         },
     )
-    observations = PointObservationSet(metadata, locations, values, variances)
+    observations = PointObservationSet(metadata, locations, values, variances=None)
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     observations.save_npz(destination)

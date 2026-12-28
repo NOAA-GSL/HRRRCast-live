@@ -26,7 +26,6 @@ from ._normalization import surface_normalization_stats
 from ._point_common import (
     nearest_time_key,
     normalized_point_arrays,
-    resolve_default_variance,
     save_point_observations,
 )
 
@@ -152,9 +151,6 @@ def prepare_madis_maritime_observations(
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported MADIS maritime variables: {variables}.")
     channels = surface_channel_indices(variables)
-    default_variance = resolve_default_variance(
-        config.default_variance, label="MADIS maritime"
-    )
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level):
         raise ValueError("MADIS maritime surface_level must be finite.")
@@ -313,7 +309,6 @@ def prepare_madis_maritime_observations(
             )
 
     values: dict[int, np.ndarray] = {}
-    variances: dict[int, np.ndarray] = {}
     with xr.open_dataset(normalization_path) as normalization:
         for variable in variables:
             channel = int(channels[variable])
@@ -322,11 +317,10 @@ def prepare_madis_maritime_observations(
             mean, standard_deviation = surface_normalization_stats(
                 normalization, variable
             )
-            values[channel], variances[channel] = normalized_point_arrays(
+            values[channel] = normalized_point_arrays(
                 np.asarray(physical[channel], dtype=np.float32),
                 mean,
                 standard_deviation,
-                default_variance,
             )
 
     metadata = ObservationMetadata(
@@ -361,7 +355,7 @@ def prepare_madis_maritime_observations(
             for key, value in locations.items()
         },
         values,
-        variances,
+        variances=None,
     )
     save_point_observations(observations, output_path)
     return observations

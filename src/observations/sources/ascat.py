@@ -30,7 +30,6 @@ from ..config import ObservationSourceConfig
 from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc, parse_datetime
 from ._normalization import surface_normalization_stats
-from ._point_common import resolve_default_variance
 
 LOGGER = logging.getLogger(__name__)
 _DEFAULT_CMR_ENDPOINT = "https://cmr.earthdata.nasa.gov/search/granules.json"
@@ -339,9 +338,6 @@ def prepare_ascat_observations(
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported ASCAT variables: {variables}.")
     channel_indices = surface_channel_indices(variables)
-    default_variance = resolve_default_variance(
-        config.default_variance, label="ASCAT"
-    )
     if config.options.get("direction_convention") != "oceanographic_to_degrees_true":
         raise ValueError("ASCAT direction_convention must explicitly be 'oceanographic_to_degrees_true'.")
     quality_reject_mask = int(config.options.get("quality_reject_mask", 7856832))
@@ -421,7 +417,6 @@ def prepare_ascat_observations(
         raise AscatAvailabilityError("No ASCAT vectors are inside the HRRR domain.")
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
-    variances: dict[int, np.ndarray] = {}
     with xr.open_dataset(normalization_path) as normalization:
         for variable in variables:
             channel = int(channel_indices[variable])
@@ -431,7 +426,6 @@ def prepare_ascat_observations(
             physical = np.asarray([record[variable] for record in records], dtype=np.float32)
             locations[channel] = np.column_stack((coordinates, np.full(len(records), float(config.options.get("surface_level", 20.0))))).astype(np.float32)
             values[channel] = ((physical - mean) / standard_deviation)[None, :]
-            variances[channel] = np.full((1, len(records)), default_variance, dtype=np.float32)
     metadata = ObservationMetadata(
         source_id=config.source_id, analysis_time=analysis,
         observation_time=max(record["time"] for record in records),
@@ -446,6 +440,6 @@ def prepare_ascat_observations(
             "normalization_file": str(normalization_path),
         },
     )
-    observations = PointObservationSet(metadata, locations, values, variances)
+    observations = PointObservationSet(metadata, locations, values, variances=None)
     output_path = Path(output_path); output_path.parent.mkdir(parents=True, exist_ok=True); observations.save_npz(output_path)
     return observations

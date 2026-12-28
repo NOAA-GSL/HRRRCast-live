@@ -61,7 +61,7 @@ def _config(**option_updates: object) -> ObservationSourceConfig:
         source_id="nexrad_vwp",
         source_type="nexrad_vwp",
         representation=ObservationKind.POINT,
-        default_variance=0.2,
+        variance_scale=0.2,
         assimilation_window=AssimilationWindowConfig(20, 10),
         options=options,
     )
@@ -421,13 +421,18 @@ class NexradVwpTest(unittest.TestCase):
                     grid_path,
                     normalization_path,
                     output_path,
-                    _config(radar_ids=["KJAX"]),
+                    _config(radar_ids=["KJAX"], include_rms_in_variance=True),
                 )
             np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 900)], [[-2.0]])
             np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 1000)], [[4.0]])
             np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 900)], [[3.0]])
             np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 1000)], [[0.0]])
-            np.testing.assert_allclose(observations.variances[pressure_channel("UGRD", 900)], [[0.2]])
+            expected_variance = (2.0 * 0.514444 / 2.0) ** 2
+            np.testing.assert_allclose(
+                observations.variances[pressure_channel("UGRD", 900)],
+                [[expected_variance]],
+                rtol=1e-5,
+            )
             self.assertTrue(output_path.is_file())
             self.assertEqual(
                 observations.metadata.attributes["vertical_mapping"],

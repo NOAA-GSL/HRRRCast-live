@@ -31,7 +31,6 @@ from ._normalization import pressure_normalization_stats
 from ._point_common import (
     nearest_time_key,
     normalized_point_arrays,
-    resolve_default_variance,
 )
 from ._madis_archive import (
     download_hourly_archive,
@@ -423,10 +422,6 @@ def prepare_madis_acars_observations(
     if not variables or set(variables) - _SUPPORTED_VARIABLES:
         raise ValueError(f"Unsupported MADIS ACARS variables: {variables}.")
 
-    default_variance = resolve_default_variance(
-        config.default_variance, label="MADIS ACARS"
-    )
-
     log_tolerance_raw = config.options.get("maximum_log_pressure_distance", 0.06)
     hpa_tolerance_raw = config.options.get("maximum_pressure_difference_hpa", 35.0)
     maximum_log_pressure_distance = (
@@ -482,7 +477,6 @@ def prepare_madis_acars_observations(
 
     with xr.open_dataset(normalization_path) as normalization:
         normalized_values: dict[int, np.ndarray] = {}
-        normalized_variances: dict[int, np.ndarray] = {}
         for record_index, report in enumerate(reports):
             level_index = int(report["level_index"])
             for variable in variables:
@@ -508,13 +502,10 @@ def prepare_madis_acars_observations(
                 normalization, variable, level_index
             )
             values = np.asarray(values_list, dtype=np.float32)
-            normalized_values[channel], normalized_variances[channel] = (
-                normalized_point_arrays(
-                    values,
-                    mean,
-                    standard_deviation,
-                    default_variance,
-                )
+            normalized_values[channel] = normalized_point_arrays(
+                values,
+                mean,
+                standard_deviation,
             )
 
     if not physical_values:
@@ -559,7 +550,7 @@ def prepare_madis_acars_observations(
         metadata=metadata,
         locations=point_locations,
         values=normalized_values,
-        variances=normalized_variances,
+        variances=None,
     )
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -37,7 +37,7 @@ from ._madis_archive import (
     find_local_hourly_archive,
 )
 from ._normalization import surface_normalization_stats
-from ._point_common import nearest_time_key, resolve_default_variance
+from ._point_common import nearest_time_key
 
 
 LOGGER = logging.getLogger(__name__)
@@ -435,9 +435,6 @@ def prepare_madis_mesonet_observations(
     """Prepare QC-passing surface fields as normalized HRRR point observations."""
     _validate_source(config, "preparation")
     variables, channel_indices = _configured_variables(config)
-    default_variance = resolve_default_variance(
-        config.default_variance, label="MADIS mesonet"
-    )
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level) or surface_level < 0.0:
         raise ValueError("MADIS mesonet surface_level must be finite and non-negative.")
@@ -458,7 +455,6 @@ def prepare_madis_mesonet_observations(
 
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
-    variances: dict[int, np.ndarray] = {}
     records_by_channel: dict[str, list[dict[str, Any]]] = {}
     with xr.open_dataset(normalization_path) as normalization:
         for variable in variables:
@@ -485,11 +481,6 @@ def prepare_madis_mesonet_observations(
             ).astype(np.float32)
             values[channel] = ((physical - mean) / standard_deviation)[None, :].astype(
                 np.float32
-            )
-            variances[channel] = np.full(
-                values[channel].shape,
-                default_variance,
-                dtype=np.float32,
             )
             records_by_channel[str(channel)] = [
                 {
@@ -566,7 +557,7 @@ def prepare_madis_mesonet_observations(
             "time_selection": "nearest_to_analysis_per_provider_station_received_before_window_end",
         },
     )
-    observations = PointObservationSet(metadata, locations, values, variances)
+    observations = PointObservationSet(metadata, locations, values, variances=None)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     observations.save_npz(output_path)
