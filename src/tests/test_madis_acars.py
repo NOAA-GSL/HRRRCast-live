@@ -15,6 +15,7 @@ import numpy as np
 import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
+from observations.grids import rotate_earth_winds_to_hrrr_grid
 from observations.schema import ObservationKind, PointObservationSet
 from observations.sources.madis_acars import (
     MadisAcarsAsset,
@@ -285,8 +286,11 @@ class MadisAcarsTest(unittest.TestCase):
             self.assertEqual(restored.channels, channels)
 
             np.testing.assert_allclose(result.values[60 + level_index_900], [[2.0]], atol=1e-6)
-            np.testing.assert_allclose(result.values[level_index_900], [[5.0]], atol=1e-6)
-            np.testing.assert_allclose(result.values[20 + level_index_900], [[0.0]], atol=1e-5)
+            expected_u, expected_v = rotate_earth_winds_to_hrrr_grid(
+                [10.0], [0.0], [-97.0], directory / "grid.npz"
+            )
+            np.testing.assert_allclose(result.values[level_index_900], [expected_u / 2.0], atol=1e-6)
+            np.testing.assert_allclose(result.values[20 + level_index_900], [expected_v / 2.0], atol=1e-6)
 
             pressure_hpa = _pressure_from_pressure_altitude_meters(1000.0) * 0.01
             q = _specific_humidity(280.0, pressure_hpa)

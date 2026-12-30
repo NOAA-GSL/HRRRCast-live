@@ -12,6 +12,7 @@ import numpy as np
 import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
+from observations.grids import rotate_earth_winds_to_hrrr_grid
 from observations.schema import ObservationKind
 from observations.sources.madis_maritime import (
     MadisMaritimeAsset,
@@ -68,8 +69,11 @@ class MadisMaritimeTest(unittest.TestCase):
             xr.Dataset({value: (("stat",), stats) for value in ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"]}).to_netcdf(normalization)
             output = directory / "obs.npz"
             observations = prepare_madis_maritime_observations(MadisMaritimeAsset((raw,), ("test",), ANALYSIS), ANALYSIS, grid, normalization, output, config())
-            np.testing.assert_allclose(observations.values[124], [[5.0]], atol=1e-6)
-            np.testing.assert_allclose(observations.values[125], [[0.0]], atol=1e-6)
+            expected_u, expected_v = rotate_earth_winds_to_hrrr_grid(
+                [10.0], [0.0], [-100.5], grid
+            )
+            np.testing.assert_allclose(observations.values[124], [expected_u / 2.0], atol=1e-6)
+            np.testing.assert_allclose(observations.values[125], [expected_v / 2.0], atol=1e-6)
             np.testing.assert_allclose(observations.values[123], [[145.0]])
             self.assertEqual(observations.metadata.attributes["platform_types"], [1])
             self.assertTrue(output.is_file())

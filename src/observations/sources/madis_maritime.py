@@ -14,7 +14,11 @@ import xarray as xr
 
 from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
-from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
+from ..grids import (
+    lat_lon_to_hrrr_fractional_coordinates,
+    load_hrrr_grid,
+    rotate_earth_winds_to_hrrr_grid,
+)
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc
 from ._madis_archive import (
     HttpGet,
@@ -287,6 +291,22 @@ def prepare_madis_maritime_observations(
     if not reports:
         raise ValueError("No MADIS maritime reports are inside the HRRR domain.")
 
+    wind_reports = [
+        report
+        for report in reports
+        if "UGRD10M" in report["values"] and "VGRD10M" in report["values"]
+    ]
+    if wind_reports:
+        u_grid, v_grid = rotate_earth_winds_to_hrrr_grid(
+            [report["values"]["UGRD10M"] for report in wind_reports],
+            [report["values"]["VGRD10M"] for report in wind_reports],
+            [report["longitude"] for report in wind_reports],
+            hrrr_grid_path,
+        )
+        for index, report in enumerate(wind_reports):
+            report["values"]["UGRD10M"] = float(u_grid[index])
+            report["values"]["VGRD10M"] = float(v_grid[index])
+
     locations: dict[int, list[list[float]]] = {}
     physical: dict[int, list[float]] = {}
     times_by_channel: dict[int, list[str]] = {}
@@ -336,6 +356,7 @@ def prepare_madis_maritime_observations(
             "request_urls": list(asset.request_urls),
             "retrieved_at": format_utc(asset.retrieved_at),
             "variables": list(variables),
+            "wind_reference_frame": "hrrr_grid_relative",
             "stations": [report["station"] for report in reports],
             "platform_types": [report["platform"] for report in reports],
             "observation_times": {

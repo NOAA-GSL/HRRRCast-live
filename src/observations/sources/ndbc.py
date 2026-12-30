@@ -34,7 +34,11 @@ import xarray as xr
 
 from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
-from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
+from ..grids import (
+    lat_lon_to_hrrr_fractional_coordinates,
+    load_hrrr_grid,
+    rotate_earth_winds_to_hrrr_grid,
+)
 from ..schema import (
     ObservationKind,
     ObservationMetadata,
@@ -769,11 +773,29 @@ def prepare_ndbc_observations(
         latitudes, longitudes, grid_latitudes, grid_longitudes
     )
     selected = [report for report, keep in zip(selected, on_grid) if keep]
+    longitudes = np.asarray(
+        [float(report["longitude"]) for report in selected], dtype=np.float64
+    )
     coordinates = coordinates[on_grid]
     if not selected:
         raise ValueError("No selected NDBC stations are inside the HRRR domain.")
 
     physical = [_physical_values(report) for report in selected]
+    wind_indices = [
+        index
+        for index, report_values in enumerate(physical)
+        if "UGRD10M" in report_values and "VGRD10M" in report_values
+    ]
+    if wind_indices:
+        u_grid, v_grid = rotate_earth_winds_to_hrrr_grid(
+            [physical[index]["UGRD10M"] for index in wind_indices],
+            [physical[index]["VGRD10M"] for index in wind_indices],
+            longitudes[wind_indices],
+            hrrr_grid_path,
+        )
+        for output_index, report_index in enumerate(wind_indices):
+            physical[report_index]["UGRD10M"] = float(u_grid[output_index])
+            physical[report_index]["VGRD10M"] = float(v_grid[output_index])
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
     records_by_channel: dict[str, list[dict[str, Any]]] = {}
@@ -830,6 +852,7 @@ def prepare_ndbc_observations(
             "request_urls": list(cache.get("request_urls", [])),
             "retrieved_at": format_utc(asset.retrieved_at),
             "variables": list(variables),
+            "wind_reference_frame": "hrrr_grid_relative",
             "channel_indices": {name: channels[name] for name in variables},
             "records_by_channel": records_by_channel,
             "normalization_file": str(normalization_path),

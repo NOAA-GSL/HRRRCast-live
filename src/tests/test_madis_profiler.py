@@ -11,6 +11,7 @@ import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
 from observations.channels import pressure_channel
+from observations.grids import rotate_earth_winds_to_hrrr_grid
 from observations.schema import ObservationKind
 from observations.sources.madis_profiler import (
     MadisProfilerAsset,
@@ -84,9 +85,15 @@ class MadisProfilerTest(unittest.TestCase):
             asset = MadisProfilerAsset((raw,), ("test",), ANALYSIS)
             output = directory / "obs.npz"
             observations = prepare_madis_profiler_observations(asset, ANALYSIS, grid, normalization, output, config())
-            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 900)], [[20 * 0.5144444444444445 / 2]])
-            np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 900)], [[-10 * 0.5144444444444445 / 2]])
-            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 1000)], [[10 * 0.5144444444444445 / 2]])
+            expected_u, expected_v = rotate_earth_winds_to_hrrr_grid(
+                [20 * 0.5144444444444445, 10 * 0.5144444444444445],
+                [-10 * 0.5144444444444445, 0.0],
+                [-100.5, -100.5],
+                grid,
+            )
+            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 900)], [[expected_u[0] / 2]])
+            np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 900)], [[expected_v[0] / 2]])
+            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 1000)], [[expected_u[1] / 2]])
             self.assertEqual(observations.metadata.attributes["rass_temperature_policy"], "not_assimilated_requires_virtual_temperature_operator")
             self.assertTrue(output.is_file())
 

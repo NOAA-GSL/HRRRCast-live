@@ -17,6 +17,7 @@ import numpy as np
 import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
+from observations.grids import rotate_earth_winds_to_hrrr_grid
 from observations.schema import ObservationKind, PointObservationSet
 from observations.sources.ndbc import (
     NdbcAsset,
@@ -358,9 +359,14 @@ class NdbcTest(unittest.TestCase):
             self.assertEqual(result.values[123].shape, (1, 2))
             self.assertEqual(result.values[121].shape, (1, 2))
             np.testing.assert_allclose(result.values[121], [[0.5, 0.15]], atol=1e-6)
-            # The nearest 41001 report is 5 m/s from 90 degrees (u=-5), while
-            # 41002 is 10 m/s from 270 degrees (u=+10); normalize by std=2.
-            np.testing.assert_allclose(result.values[124], [[-2.5, 5.0]], atol=1e-6)
+            expected_u, expected_v = rotate_earth_winds_to_hrrr_grid(
+                [-5.0, 10.0],
+                [0.0, 0.0],
+                [-72.7, -75.2],
+                directory / "grid.npz",
+            )
+            np.testing.assert_allclose(result.values[124], [expected_u / 2.0], atol=1e-6)
+            np.testing.assert_allclose(result.values[125], [expected_v / 2.0], atol=1e-6)
             self.assertIsNone(result.variances)
             self.assertIsNone(restored.variances)
             np.testing.assert_allclose(

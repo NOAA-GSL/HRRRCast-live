@@ -24,7 +24,11 @@ import xarray as xr
 
 from ..channels import PRESSURE_LEVELS_HPA, pressure_channel
 from ..config import ObservationSourceConfig
-from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
+from ..grids import (
+    lat_lon_to_hrrr_fractional_coordinates,
+    load_hrrr_grid,
+    rotate_earth_winds_to_hrrr_grid,
+)
 from ..schema import (
     ObservationKind,
     ObservationMetadata,
@@ -442,10 +446,13 @@ def prepare_goes_winds_observations(
         raise ValueError("No GOES wind vectors mapped to the HRRR domain and model levels.")
 
     direction_radians = np.deg2rad(vectors["direction"])
-    physical = {
-        "UGRD": -vectors["speed"] * np.sin(direction_radians),
-        "VGRD": -vectors["speed"] * np.cos(direction_radians),
-    }
+    u_grid, v_grid = rotate_earth_winds_to_hrrr_grid(
+        -vectors["speed"] * np.sin(direction_radians),
+        -vectors["speed"] * np.cos(direction_radians),
+        vectors["longitude"],
+        hrrr_grid_path,
+    )
+    physical = {"UGRD": u_grid, "VGRD": v_grid}
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
     channel_bands: dict[str, list[int]] = {}
@@ -494,6 +501,7 @@ def prepare_goes_winds_observations(
             "object_keys": list(asset.object_keys),
             "bands": sorted(set(vectors["band"].astype(int).tolist())),
             "variables": list(variables),
+            "wind_reference_frame": "hrrr_grid_relative",
             "pressure_levels_hpa": list(PRESSURE_LEVELS_HPA),
             "maximum_pressure_difference_hpa": maximum_difference,
             "quality_policy": "DQF equals zero",

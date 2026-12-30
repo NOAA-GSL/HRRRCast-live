@@ -26,7 +26,11 @@ from ..channels import (
     pressure_level_height_pairs,
 )
 from ..config import ObservationSourceConfig
-from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
+from ..grids import (
+    lat_lon_to_hrrr_fractional_coordinates,
+    load_hrrr_grid,
+    rotate_earth_winds_to_hrrr_grid,
+)
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc
 from ._normalization import pressure_normalization_stats
 from ._point_common import (
@@ -243,6 +247,12 @@ def prepare_madis_profiler_observations(
         heights_msl = np.asarray(profile["heights_agl"], dtype=np.float64) + float(profile["elevation"])
         u_winds = np.asarray(profile["u"], dtype=np.float64)
         v_winds = np.asarray(profile["v"], dtype=np.float64)
+        u_winds, v_winds = rotate_earth_winds_to_hrrr_grid(
+            u_winds,
+            v_winds,
+            float(profile["longitude"]),
+            hrrr_grid_path,
+        )
         u_qc = np.asarray(profile["u_qc"]).astype("U1")
         v_qc = np.asarray(profile["v_qc"]).astype("U1")
         added = False
@@ -309,6 +319,7 @@ def prepare_madis_profiler_observations(
             "stations": [profile["station"] for profile in used_profiles],
             "station_types": [profile["station_type"] for profile in used_profiles],
             "variables": list(variables),
+            "wind_reference_frame": "hrrr_grid_relative",
             "pressure_levels_hpa": list(PRESSURE_LEVELS_HPA),
             "model_level_heights_msl_m": {
                 str(int(level)): float(height)

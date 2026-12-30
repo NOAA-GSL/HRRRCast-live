@@ -17,6 +17,7 @@ import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
 from observations.channels import pressure_channel
+from observations.grids import rotate_earth_winds_to_hrrr_grid
 from observations.schema import ObservationKind
 from observations.sources.nexrad_vwp import (
     NexradVwpAsset,
@@ -423,10 +424,13 @@ class NexradVwpTest(unittest.TestCase):
                     output_path,
                     _config(radar_ids=["KJAX"], include_rms_in_variance=True),
                 )
-            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 900)], [[-2.0]])
-            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 1000)], [[4.0]])
-            np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 900)], [[3.0]])
-            np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 1000)], [[0.0]])
+            expected_u, expected_v = rotate_earth_winds_to_hrrr_grid(
+                [-4.0, 8.0], [6.0, 0.0], [-81.702, -81.702], grid_path
+            )
+            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 900)], [[expected_u[0] / 2.0]])
+            np.testing.assert_allclose(observations.values[pressure_channel("UGRD", 1000)], [[expected_u[1] / 2.0]])
+            np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 900)], [[expected_v[0] / 2.0]])
+            np.testing.assert_allclose(observations.values[pressure_channel("VGRD", 1000)], [[expected_v[1] / 2.0]])
             expected_variance = (2.0 * 0.514444 / 2.0) ** 2
             np.testing.assert_allclose(
                 observations.variances[pressure_channel("UGRD", 900)],

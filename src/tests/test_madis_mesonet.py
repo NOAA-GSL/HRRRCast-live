@@ -14,6 +14,7 @@ import numpy as np
 import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
+from observations.grids import rotate_earth_winds_to_hrrr_grid
 from observations.schema import ObservationKind, PointObservationSet
 from observations.sources.madis_mesonet import (
     MadisMesonetAsset,
@@ -199,8 +200,11 @@ class MadisMesonetTest(unittest.TestCase):
             # Earlier equidistant GPSMET/A1 report wins; restricted B and late D are excluded.
             np.testing.assert_allclose(result.values[123], [[1.8]])
             np.testing.assert_allclose(result.values[128], [[0.8]])
-            np.testing.assert_allclose(result.values[124], [[4.0]], atol=1e-6)
-            np.testing.assert_allclose(result.values[125], [[0.0]], atol=1e-5)
+            expected_u, expected_v = rotate_earth_winds_to_hrrr_grid(
+                [8.0], [0.0], [-97.0], directory / "grid.npz"
+            )
+            np.testing.assert_allclose(result.values[124], [expected_u / 2.0], atol=1e-6)
+            np.testing.assert_allclose(result.values[125], [expected_v / 2.0], atol=1e-6)
             np.testing.assert_allclose(result.values[121], [[-0.1]])
             np.testing.assert_allclose(result.locations[123], [[10.0, 20.0, 20.0]])
 

@@ -33,7 +33,11 @@ from transform import log_transform_array
 
 from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
-from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
+from ..grids import (
+    lat_lon_to_hrrr_fractional_coordinates,
+    load_hrrr_grid,
+    rotate_earth_winds_to_hrrr_grid,
+)
 from ..schema import (
     ObservationKind,
     ObservationMetadata,
@@ -668,6 +672,9 @@ def prepare_metar_observations(
         hrrr_longitudes,
     )
     selected_reports = [report for report, keep in zip(selected_reports, on_grid) if keep]
+    station_longitudes = np.asarray(
+        [float(report["lon"]) for report in selected_reports], dtype=np.float64
+    )
     fractional_coordinates = fractional_coordinates[on_grid]
     if not selected_reports:
         raise ValueError("No selected METAR stations are inside the HRRR grid domain.")
@@ -678,6 +685,21 @@ def prepare_metar_observations(
         _physical_values(report, maximum_assimilated_visibility_miles)
         for report in selected_reports
     ]
+    wind_indices = [
+        index
+        for index, report_values in enumerate(physical_by_report)
+        if "UGRD10M" in report_values and "VGRD10M" in report_values
+    ]
+    if wind_indices:
+        u_grid, v_grid = rotate_earth_winds_to_hrrr_grid(
+            [physical_by_report[index]["UGRD10M"] for index in wind_indices],
+            [physical_by_report[index]["VGRD10M"] for index in wind_indices],
+            station_longitudes[wind_indices],
+            hrrr_grid_path,
+        )
+        for output_index, report_index in enumerate(wind_indices):
+            physical_by_report[report_index]["UGRD10M"] = float(u_grid[output_index])
+            physical_by_report[report_index]["VGRD10M"] = float(v_grid[output_index])
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
     station_ids_by_channel: dict[str, list[str]] = {}
@@ -759,6 +781,7 @@ def prepare_metar_observations(
             "retrieved_at": format_utc(asset.retrieved_at or retrieved_at),
             "source_file": asset.path.name,
             "variables": list(variables),
+            "wind_reference_frame": "hrrr_grid_relative",
             "channel_indices": {variable: channel_indices[variable] for variable in variables},
             "station_ids_by_channel": station_ids_by_channel,
             "observation_times_by_channel": observation_times_by_channel,

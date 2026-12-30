@@ -18,7 +18,11 @@ from ..channels import (
     pressure_channel_components,
 )
 from ..config import ObservationSourceConfig
-from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
+from ..grids import (
+    lat_lon_to_hrrr_fractional_coordinates,
+    load_hrrr_grid,
+    rotate_earth_winds_to_hrrr_grid,
+)
 from ..schema import (
     ObservationKind,
     ObservationMetadata,
@@ -335,14 +339,20 @@ def prepare_madis_radiosonde_observations(
             direction = np.asarray(record.get("wdMan", np.full_like(pressure, np.nan)))
             speed = np.asarray(record.get("wsMan", np.full_like(pressure, np.nan)))
             radians = np.deg2rad(direction)
+            u_grid, v_grid = rotate_earth_winds_to_hrrr_grid(
+                -speed * np.sin(radians),
+                -speed * np.cos(radians),
+                float(record["longitude"]),
+                hrrr_grid_path,
+            )
             source_values = {
                 "TMP": np.asarray(record.get("tpMan", np.full_like(pressure, np.nan))),
                 "HGT": np.asarray(record.get("htMan", np.full_like(pressure, np.nan))),
                 "SPFH": _specific_humidity(
                     np.asarray(record.get("tdMan", np.full_like(pressure, np.nan))), pressure
                 ),
-                "UGRD": -speed * np.sin(radians),
-                "VGRD": -speed * np.cos(radians),
+                "UGRD": u_grid,
+                "VGRD": v_grid,
             }
             source_valid = {
                 "TMP": np.asarray(record.get("tpManValid", np.zeros_like(pressure, dtype=bool))),
@@ -403,6 +413,7 @@ def prepare_madis_radiosonde_observations(
             "pressure_levels_hpa": list(PRESSURE_LEVELS_HPA),
             "physical_units": {"SPFH": "kg kg-1"},
             "variables": list(variables),
+            "wind_reference_frame": "hrrr_grid_relative",
             "station_ids": {str(key): value for key, value in station_ids.items()},
             "observation_times": {str(key): value for key, value in observation_times.items()},
             "qc_rejected_descriptors": sorted(_REJECTED_QC),

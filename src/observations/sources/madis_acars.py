@@ -19,7 +19,11 @@ from ..channels import (
     pressure_channel_components,
 )
 from ..config import ObservationSourceConfig
-from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
+from ..grids import (
+    lat_lon_to_hrrr_fractional_coordinates,
+    load_hrrr_grid,
+    rotate_earth_winds_to_hrrr_grid,
+)
 from ..schema import (
     ObservationKind,
     ObservationMetadata,
@@ -465,11 +469,30 @@ def prepare_madis_acars_observations(
         latitudes, longitudes, target_latitudes, target_longitudes
     )
     reports = [report for report, keep in zip(reports, on_grid) if keep]
+    longitudes = np.asarray(
+        [report["longitude"] for report in reports], dtype=np.float64
+    )
     coordinates = coordinates[on_grid]
     if not reports:
         raise MadisAcarsAvailabilityError(
             "No selected MADIS ACARS reports are inside the HRRR domain."
         )
+
+    wind_indices = [
+        index
+        for index, report in enumerate(reports)
+        if "UGRD" in report["values"] and "VGRD" in report["values"]
+    ]
+    if wind_indices:
+        u_grid, v_grid = rotate_earth_winds_to_hrrr_grid(
+            [reports[index]["values"]["UGRD"] for index in wind_indices],
+            [reports[index]["values"]["VGRD"] for index in wind_indices],
+            longitudes[wind_indices],
+            hrrr_grid_path,
+        )
+        for output_index, report_index in enumerate(wind_indices):
+            reports[report_index]["values"]["UGRD"] = float(u_grid[output_index])
+            reports[report_index]["values"]["VGRD"] = float(v_grid[output_index])
 
     locations: dict[int, list[list[float]]] = {}
     physical_values: dict[int, list[float]] = {}
@@ -534,6 +557,7 @@ def prepare_madis_acars_observations(
             "retrieved_at": format_utc(asset.retrieved_at),
             "pressure_levels_hpa": list(PRESSURE_LEVELS_HPA),
             "variables": list(variables),
+            "wind_reference_frame": "hrrr_grid_relative",
             "observation_times": {str(key): value for key, value in observation_times.items()},
             "madis_qc_rejected_descriptors": sorted(_REJECTED_QC),
             "vertical_mapping": "nearest_model_level_with_log_or_hpa_tolerance",

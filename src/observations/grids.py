@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,68 @@ def load_hrrr_grid(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
     if not np.all(np.isfinite(latitudes)) or not np.all(np.isfinite(longitudes)):
         raise ValueError("HRRR latitude/longitude grids must be finite.")
     return latitudes, longitudes
+
+
+@lru_cache(maxsize=16)
+def _hrrr_lambert_parameters(path: str | Path) -> tuple[float, float]:
+    """Return the target grid's Lambert cone constant and orientation longitude."""
+    path = Path(path)
+    if path.suffix.lower() == ".npz":
+        standard_parallel = _HRRR_STANDARD_PARALLEL_DEGREES
+        central_longitude = _HRRR_CENTRAL_LONGITUDE_DEGREES
+    else:
+        try:
+            import pygrib
+        except ImportError as exc:
+            raise ImportError(
+                "Reading HRRR Lambert parameters requires the 'pygrib' package."
+            ) from exc
+        messages = pygrib.open(str(path))
+        try:
+            message = messages[1]
+            if str(message["gridType"]).lower() != "lambert":
+                raise ValueError("HRRR wind rotation requires a Lambert target grid.")
+            standard_parallel = float(message["Latin1InDegrees"])
+            central_longitude = float(message["LoVInDegrees"])
+        finally:
+            messages.close()
+
+    central_longitude = (central_longitude + 180.0) % 360.0 - 180.0
+    if not np.isfinite(standard_parallel) or not -90.0 < standard_parallel < 90.0:
+        raise ValueError("HRRR Lambert standard parallel is invalid.")
+    if not np.isfinite(central_longitude):
+        raise ValueError("HRRR Lambert orientation longitude is invalid.")
+    return float(np.sin(np.deg2rad(standard_parallel))), central_longitude
+
+
+def rotate_earth_winds_to_hrrr_grid(
+    u_eastward: np.ndarray | float,
+    v_northward: np.ndarray | float,
+    longitudes: np.ndarray | float,
+    hrrr_grid_path: str | Path,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Rotate earth-relative east/north winds onto the target HRRR grid axes.
+
+    The target GRIB's Lambert standard parallel and orientation longitude are
+    used when available. NPZ grid archives contain only latitude/longitude, so
+    they use the canonical HRRR Lambert parameters used by this module.
+    """
+    u_values, v_values, longitude_values = np.broadcast_arrays(
+        np.asarray(u_eastward, dtype=np.float64),
+        np.asarray(v_northward, dtype=np.float64),
+        np.asarray(longitudes, dtype=np.float64),
+    )
+    cone_constant, central_longitude = _hrrr_lambert_parameters(hrrr_grid_path)
+    longitude_delta = (
+        longitude_values - central_longitude + 180.0
+    ) % 360.0 - 180.0
+    convergence = cone_constant * np.deg2rad(longitude_delta)
+    cosine = np.cos(convergence)
+    sine = np.sin(convergence)
+    return (
+        u_values * cosine - v_values * sine,
+        u_values * sine + v_values * cosine,
+    )
 
 
 def match_longitude_convention(

@@ -39,7 +39,11 @@ from ..channels import (
     pressure_level_height_pairs,
 )
 from ..config import ObservationSourceConfig
-from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
+from ..grids import (
+    lat_lon_to_hrrr_fractional_coordinates,
+    load_hrrr_grid,
+    rotate_earth_winds_to_hrrr_grid,
+)
 from ..schema import (
     ObservationKind,
     ObservationMetadata,
@@ -1015,7 +1019,13 @@ def prepare_nexrad_vwp_observations(
         for configured_level_index, level in candidates.items():
             pressure_level = int(pressure_levels[configured_level_index])
             level_index = int(canonical_level_indices[configured_level_index])
-            for variable, value in (("UGRD", level.u_wind_mps), ("VGRD", level.v_wind_mps)):
+            u_grid, v_grid = rotate_earth_winds_to_hrrr_grid(
+                level.u_wind_mps,
+                level.v_wind_mps,
+                profile.longitude,
+                hrrr_grid_path,
+            )
+            for variable, value in (("UGRD", u_grid), ("VGRD", v_grid)):
                 if variable not in variables:
                     continue
                 channel = pressure_channel(variable, pressure_level)
@@ -1089,6 +1099,7 @@ def prepare_nexrad_vwp_observations(
                 else "omitted_by_configuration"
             ),
             "variables": list(variables),
+            "wind_reference_frame": "hrrr_grid_relative",
             "observation_times": {str(key): value for key, value in observation_times.items()},
             "native_heights_msl_m": {str(key): value for key, value in mapped_heights.items()},
             "fit_rms_knots": {str(key): value for key, value in rms_values.items()},

@@ -12,6 +12,7 @@ import numpy as np
 import xarray as xr
 
 from observations.config import AssimilationWindowConfig, ObservationSourceConfig
+from observations.grids import rotate_earth_winds_to_hrrr_grid
 from observations.schema import ObservationKind
 from observations.sources.ascat import (
     AscatAsset,
@@ -147,8 +148,11 @@ class AscatTest(unittest.TestCase):
                     for item in caught
                 )
             )
-            np.testing.assert_allclose(observations.values[124], [[-5.0, 0.0]], atol=1e-6)
-            np.testing.assert_allclose(observations.values[125], [[0.0, 4.0]], atol=1e-6)
+            expected_u, expected_v = rotate_earth_winds_to_hrrr_grid(
+                [-10.0, 0.0], [0.0, 8.0], [-100.5, -100.5], grid
+            )
+            np.testing.assert_allclose(observations.values[124], [expected_u / 2.0], atol=1e-6)
+            np.testing.assert_allclose(observations.values[125], [expected_v / 2.0], atol=1e-6)
             self.assertIsNone(observations.variances)
             self.assertTrue(output.is_file())
 

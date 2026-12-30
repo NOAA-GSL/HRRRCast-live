@@ -27,7 +27,11 @@ import xarray as xr
 
 from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
-from ..grids import lat_lon_to_hrrr_fractional_coordinates, load_hrrr_grid
+from ..grids import (
+    lat_lon_to_hrrr_fractional_coordinates,
+    load_hrrr_grid,
+    rotate_earth_winds_to_hrrr_grid,
+)
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc, parse_datetime
 from ._normalization import surface_normalization_stats
 
@@ -415,6 +419,15 @@ def prepare_ascat_observations(
     coordinates = coordinates[on_grid]
     if not records:
         raise AscatAvailabilityError("No ASCAT vectors are inside the HRRR domain.")
+    u_grid, v_grid = rotate_earth_winds_to_hrrr_grid(
+        [record["UGRD10M"] for record in records],
+        [record["VGRD10M"] for record in records],
+        [record["longitude"] for record in records],
+        hrrr_grid_path,
+    )
+    for index, record in enumerate(records):
+        record["UGRD10M"] = float(u_grid[index])
+        record["VGRD10M"] = float(v_grid[index])
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
     with xr.open_dataset(normalization_path) as normalization:
@@ -434,6 +447,7 @@ def prepare_ascat_observations(
             "provider": asset.provider, "dataset": "ASCAT Level 2 25 km ocean surface wind vectors",
             "granule_ids": list(asset.granule_ids), "urls": list(asset.urls), "raw_files": [str(path) for path in asset.paths],
             "retrieved_at": format_utc(asset.retrieved_at), "variables": list(variables),
+            "wind_reference_frame": "hrrr_grid_relative",
             "direction_convention": "oceanographic_to_degrees_true", "quality_reject_mask": quality_reject_mask,
             "quality_required": require_quality, "thinning_stride": stride,
             "observation_times": [format_utc(record["time"]) for record in records],

@@ -10,6 +10,7 @@ import numpy as np
 import xarray as xr
 
 from observations import AssimilationWindowConfig, ObservationKind, ObservationSourceConfig
+from observations.grids import rotate_earth_winds_to_hrrr_grid
 from observations.sources import (
     GoesWindsAsset,
     band_from_path,
@@ -188,9 +189,12 @@ class GoesWindsTest(unittest.TestCase):
             u900 = level_900
             v900 = 20 + level_900
             v750 = 20 + level_750
-            np.testing.assert_allclose(observations.values[u900], [[5.0]], atol=1e-6)
-            np.testing.assert_allclose(observations.values[v900], [[0.0]], atol=1e-6)
-            np.testing.assert_allclose(observations.values[v750], [[-4.0]], atol=1e-6)
+            expected_u, expected_v = rotate_earth_winds_to_hrrr_grid(
+                [10.0, 0.0], [0.0, -8.0], [-100.5, -100.5], grid_path
+            )
+            np.testing.assert_allclose(observations.values[u900], [[expected_u[0] / 2.0]], atol=1e-6)
+            np.testing.assert_allclose(observations.values[v900], [[expected_v[0] / 2.0]], atol=1e-6)
+            np.testing.assert_allclose(observations.values[v750], [[expected_v[1] / 2.0]], atol=1e-6)
             self.assertIsNone(observations.variances)
             self.assertTrue(output_path.is_file())
             self.assertEqual(observations.metadata.attributes["quality_policy"], "DQF equals zero")
