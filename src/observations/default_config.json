@@ -116,6 +116,7 @@
         "historical_fallback_enabled": true,
         "historical_endpoint": "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py",
         "surface_level": 20.0,
+        "maximum_assimilated_visibility_miles": 10.0,
         "download_attempts": 3,
         "download_retry_seconds": 5,
         "request_timeout_seconds": 60,

@@ -52,6 +52,7 @@ from observations.sources import (
     wind_components,
 )
 from observations.sources._availability import availability_cutoff
+from observations.sources.metar import _visibility_meters
 
 
 MODEL_PRESSURE_LEVELS = [
@@ -826,6 +827,12 @@ class MadisRadiosondeSourceTest(unittest.TestCase):
 
 
 class MetarSourceTest(unittest.TestCase):
+    def test_visibility_excludes_reporting_ceiling_and_higher_values(self) -> None:
+        self.assertAlmostEqual(_visibility_meters(9.0), 9.0 * 1609.344)
+        self.assertIsNone(_visibility_meters(10.0))
+        self.assertIsNone(_visibility_meters("10+"))
+        self.assertIsNone(_visibility_meters(15.0))
+
     @staticmethod
     def config(*, after_minutes: int = 0, **options) -> ObservationSourceConfig:
         merged_options = {
@@ -1080,7 +1087,7 @@ class MetarSourceTest(unittest.TestCase):
             wspd=10,
             wdir=270,
             slp=1012.0,
-            visib="10+",
+            visib=5.0,
             altim=999.0,
             lat=39.5,
             lon=-100.5,
@@ -1139,7 +1146,7 @@ class MetarSourceTest(unittest.TestCase):
         )
         self.assertAlmostEqual(float(restored.values[123][0, 0]), 1.575, places=5)
         self.assertAlmostEqual(float(restored.values[121][0, 0]), 1.2, places=5)
-        expected_visibility = np.log1p(10.0 * 1609.344) - 9.0
+        expected_visibility = np.log1p(5.0 * 1609.344) - 9.0
         self.assertAlmostEqual(
             float(restored.values[133][0, 0]), expected_visibility, places=5
         )

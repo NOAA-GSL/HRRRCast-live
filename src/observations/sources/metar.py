@@ -51,6 +51,7 @@ _AWC_METAR_ENDPOINT = "https://aviationweather.gov/api/data/metar"
 _IEM_ASOS_ENDPOINT = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 _KNOTS_TO_METERS_PER_SECOND = 0.5144444444444445
 _STATUTE_MILES_TO_METERS = 1609.344
+_DEFAULT_MAXIMUM_ASSIMILATED_VISIBILITY_MILES = 10.0
 _SUPPORTED_VARIABLES = frozenset(
     {"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"}
 )
@@ -537,20 +538,31 @@ def _finite_number(value: Any) -> float | None:
     return number if np.isfinite(number) else None
 
 
-def _visibility_meters(value: Any) -> float | None:
-    """Convert decoded METAR visibility in statute miles to metres."""
+def _visibility_meters(
+    value: Any,
+    maximum_assimilated_miles: float = _DEFAULT_MAXIMUM_ASSIMILATED_VISIBILITY_MILES,
+) -> float | None:
+    """Convert uncensored METAR visibility below the reporting ceiling to metres."""
     if isinstance(value, str):
         value = value.strip()
         if value.endswith("+"):
             value = value[:-1]
     visibility_miles = _finite_number(value)
-    if visibility_miles is None or visibility_miles < 0.0:
+    if (
+        visibility_miles is None
+        or visibility_miles < 0.0
+        or visibility_miles >= maximum_assimilated_miles
+    ):
         return None
-    visibility_meters = visibility_miles * _STATUTE_MILES_TO_METERS
-    return visibility_meters if visibility_meters <= 100_000.0 else None
+    return visibility_miles * _STATUTE_MILES_TO_METERS
 
 
-def _physical_values(report: Mapping[str, Any]) -> dict[str, float]:
+def _physical_values(
+    report: Mapping[str, Any],
+    maximum_assimilated_visibility_miles: float = (
+        _DEFAULT_MAXIMUM_ASSIMILATED_VISIBILITY_MILES
+    ),
+) -> dict[str, float]:
     values: dict[str, float] = {}
     temperature = _finite_number(report.get("temp"))
     if temperature is not None and -100.0 <= temperature <= 60.0:
@@ -564,7 +576,9 @@ def _physical_values(report: Mapping[str, Any]) -> dict[str, float]:
     sea_level_pressure = _finite_number(report.get("slp"))
     if sea_level_pressure is not None and 800.0 <= sea_level_pressure <= 1100.0:
         values["MSLMA"] = sea_level_pressure * 100.0
-    visibility = _visibility_meters(report.get("visib"))
+    visibility = _visibility_meters(
+        report.get("visib"), maximum_assimilated_visibility_miles
+    )
     if visibility is not None:
         values["VIS"] = visibility
     return values
@@ -609,6 +623,19 @@ def prepare_metar_observations(
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level) or surface_level < 0.0:
         raise ValueError("METAR surface_level must be finite and non-negative.")
+    maximum_assimilated_visibility_miles = float(
+        config.options.get(
+            "maximum_assimilated_visibility_miles",
+            _DEFAULT_MAXIMUM_ASSIMILATED_VISIBILITY_MILES,
+        )
+    )
+    if (
+        not np.isfinite(maximum_assimilated_visibility_miles)
+        or maximum_assimilated_visibility_miles <= 0.0
+    ):
+        raise ValueError(
+            "METAR maximum_assimilated_visibility_miles must be finite and positive."
+        )
 
     hrrr_latitudes, hrrr_longitudes = load_hrrr_grid(hrrr_grid_path)
     station_latitudes = np.asarray(
@@ -647,7 +674,10 @@ def prepare_metar_observations(
     y_coordinates = fractional_coordinates[:, 0]
     x_coordinates = fractional_coordinates[:, 1]
 
-    physical_by_report = [_physical_values(report) for report in selected_reports]
+    physical_by_report = [
+        _physical_values(report, maximum_assimilated_visibility_miles)
+        for report in selected_reports
+    ]
     locations: dict[int, np.ndarray] = {}
     values: dict[int, np.ndarray] = {}
     station_ids_by_channel: dict[str, list[str]] = {}
@@ -737,7 +767,11 @@ def prepare_metar_observations(
             "normalization_file": str(normalization_path),
             "transforms": {"VIS": "log1p"} if "VIS" in variables else {},
             "visibility_processing": (
-                "AWC visib/IEM vsby statute miles converted to metres, then log1p"
+                "AWC visib/IEM vsby statute miles strictly below the configured "
+                "reporting ceiling converted to metres, then log1p"
+            ),
+            "maximum_assimilated_visibility_miles": (
+                maximum_assimilated_visibility_miles
             ),
             "time_selection": (
                 "nearest_to_analysis_per_station_with_estimated_receipt_at_observation_time"
