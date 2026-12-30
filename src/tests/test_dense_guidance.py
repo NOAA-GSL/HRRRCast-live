@@ -9,6 +9,7 @@ import tensorflow as tf
 
 from score_based_da import (
     DenseGuidance,
+    PointDiagnosticSlice,
     PointGuidance,
     compute_channel_guidance_scales,
     compute_dense_observation_gradient,
@@ -248,6 +249,15 @@ class DenseObservationGradientTest(unittest.TestCase):
                 adjoint=adjoint,
                 variance=1.0,
                 gamma=0.0,
+                diagnostic_slices=(
+                    PointDiagnosticSlice(
+                        source_id="metar",
+                        variable_name="T2M",
+                        variable_index=0,
+                        start=0,
+                        stop=1,
+                    ),
+                ),
             ),
             dense_guidance=[
                 DenseGuidance(
@@ -267,6 +277,43 @@ class DenseObservationGradientTest(unittest.TestCase):
         self.assertIsNotNone(metrics.observation_rmse)
         self.assertIsNotNone(metrics.background_rmse)
         self.assertTrue(bool(metrics.finite.numpy()))
+        breakdown_keys = {
+            (item.source_id, item.variable_name, item.diagnostic_group)
+            for item in metrics.fit_breakdown
+        }
+        self.assertIn(("metar", "T2M", "observation"), breakdown_keys)
+        self.assertIn(
+            ("dense_observation", "all", "background"), breakdown_keys
+        )
+
+    def test_progress_metrics_split_named_dense_channels(self) -> None:
+        _, _, metrics = compute_sda_posterior_guidance(
+            x_t=tf.zeros((1, 1, 2, 2), dtype=tf.float32),
+            denoise_fn=lambda state: state,
+            t=tf.constant(0, dtype=tf.int32),
+            dense_guidance=[
+                DenseGuidance(
+                    target=tf.ones((1, 1, 2, 2), dtype=tf.float32),
+                    channel_indices=(0, 1),
+                    variance=1.0,
+                    gamma=0.0,
+                    source_id="goes_abi",
+                    variable_names=("C07", "C08"),
+                )
+            ],
+            return_metrics=True,
+        )
+
+        breakdown = {
+            item.variable_name: item for item in metrics.fit_breakdown
+        }
+        self.assertEqual(set(breakdown), {"C07", "C08"})
+        self.assertTrue(
+            all(item.source_id == "goes_abi" for item in breakdown.values())
+        )
+        self.assertTrue(
+            all(float(item.count.numpy()) == 2.0 for item in breakdown.values())
+        )
 
     def test_dense_guidance_rejects_unknown_diagnostic_group(self) -> None:
         with self.assertRaisesRegex(ValueError, "diagnostic_group"):

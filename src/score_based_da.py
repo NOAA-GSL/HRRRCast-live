@@ -2105,6 +2105,25 @@ def create_composed_observation_operator(
 # ==== Compute likelihood guidance in the clean state ====
 
 @dataclass(frozen=True)
+class PointDiagnosticSlice:
+    """Identify one source/variable slice within a merged point block."""
+
+    source_id: str
+    variable_name: str
+    variable_index: int
+    start: int
+    stop: int
+
+    def __post_init__(self) -> None:
+        if not self.source_id or not self.variable_name:
+            raise ValueError("Point diagnostic labels must be non-empty.")
+        if self.variable_index < 0:
+            raise ValueError("Point diagnostic variable_index must be non-negative.")
+        if self.start < 0 or self.stop <= self.start:
+            raise ValueError("Point diagnostic slices must satisfy 0 <= start < stop.")
+
+
+@dataclass(frozen=True)
 class PointGuidance:
     """Specification for point observations mapped through an operator pair."""
 
@@ -2120,6 +2139,7 @@ class PointGuidance:
         | tuple[float | tf.Tensor, ...]
     ) = 1.0
     weights: tf.Tensor | list | np.ndarray | None = None
+    diagnostic_slices: tuple[PointDiagnosticSlice, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.observations, (list, tuple)):
@@ -2131,6 +2151,7 @@ class PointGuidance:
             raise TypeError(
                 "Point guidance operator and adjoint must both be callable."
             )
+        object.__setattr__(self, "diagnostic_slices", tuple(self.diagnostic_slices))
 
 def compute_observation_density_factors(
     H: Callable,
@@ -2505,6 +2526,8 @@ class DenseGuidance:
     guidance_scale: tf.Tensor | float = 1.0
     mask: tf.Tensor | None = None
     diagnostic_group: str = "observation"
+    source_id: str = "dense_observation"
+    variable_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         indices = tuple(self.channel_indices)
@@ -2528,7 +2551,29 @@ class DenseGuidance:
                 "Dense guidance diagnostic_group must be 'observation' or "
                 "'background'."
             )
+        if not self.source_id:
+            raise ValueError("Dense guidance source_id must be non-empty.")
+        variable_names = tuple(self.variable_names)
+        if variable_names and len(variable_names) != len(indices):
+            raise ValueError(
+                "Dense guidance variable_names must align with channel_indices."
+            )
+        if any(not name for name in variable_names):
+            raise ValueError("Dense guidance variable names must be non-empty.")
         object.__setattr__(self, "channel_indices", tuple(map(int, indices)))
+        object.__setattr__(self, "variable_names", variable_names)
+
+
+@dataclass(frozen=True)
+class SDAFitBreakdown:
+    """Raw residual accumulators for one observation source and variable."""
+
+    source_id: str
+    variable_name: str
+    diagnostic_group: str
+    unguided_squared_error: tf.Tensor
+    guided_squared_error: tf.Tensor
+    count: tf.Tensor
 
 
 @dataclass(frozen=True)
@@ -2551,6 +2596,148 @@ class SDAProgressMetrics:
     observation_rmse: tf.Tensor | None
     background_rmse: tf.Tensor | None
     finite: tf.Tensor
+    fit_breakdown: tuple[SDAFitBreakdown, ...] = ()
+
+
+def log_sda_fit_summary(
+    initial_breakdown: tuple[SDAFitBreakdown, ...],
+    final_breakdown: tuple[SDAFitBreakdown, ...],
+) -> None:
+    """Log source/base-variable fit, retaining level details at DEBUG."""
+
+    def aggregate(
+        breakdown: tuple[SDAFitBreakdown, ...],
+        squared_error_attribute: str,
+        variable_mode: str,
+    ) -> dict[tuple[str, str, str], tuple[float, float]]:
+        values: dict[tuple[str, str, str], tuple[float, float]] = {}
+        for item in breakdown:
+            squared_error = float(
+                getattr(item, squared_error_attribute).numpy()
+            )
+            count = float(item.count.numpy())
+            if variable_mode == "source":
+                variable_name = "ALL"
+            elif variable_mode == "base":
+                variable_name = item.variable_name.split("@", 1)[0]
+            else:
+                variable_name = item.variable_name
+            key = (item.diagnostic_group, item.source_id, variable_name)
+            previous_error, previous_count = values.get(key, (0.0, 0.0))
+            values[key] = (
+                previous_error + squared_error,
+                previous_count + count,
+            )
+        return values
+
+    def make_rows(
+        initial: dict[tuple[str, str, str], tuple[float, float]],
+        final: dict[tuple[str, str, str], tuple[float, float]],
+        *,
+        suppress_single_variable: bool = False,
+    ) -> list[tuple[str, ...]]:
+        rows = []
+        shared_keys = sorted(set(initial) & set(final))
+        source_variable_counts: dict[tuple[str, str], int] = {}
+        for diagnostic_group, source_id, _ in shared_keys:
+            source_key = (diagnostic_group, source_id)
+            source_variable_counts[source_key] = (
+                source_variable_counts.get(source_key, 0) + 1
+            )
+        for diagnostic_group, source_id, variable_name in shared_keys:
+            if (
+                suppress_single_variable
+                and source_variable_counts[(diagnostic_group, source_id)] <= 1
+            ):
+                continue
+            initial_error, initial_count = initial[
+                (diagnostic_group, source_id, variable_name)
+            ]
+            final_error, final_count = final[
+                (diagnostic_group, source_id, variable_name)
+            ]
+            if initial_count <= 0.0 or final_count <= 0.0:
+                continue
+            initial_rmse = np.sqrt(initial_error / initial_count)
+            final_rmse = np.sqrt(final_error / final_count)
+            ratio = final_rmse / initial_rmse if initial_rmse > 0.0 else np.nan
+            mse_reduction = (
+                100.0 * (1.0 - ratio**2) if np.isfinite(ratio) else np.nan
+            )
+            rows.append(
+                (
+                    diagnostic_group,
+                    source_id,
+                    variable_name,
+                    str(int(final_count)),
+                    f"{initial_rmse:.6g}",
+                    f"{final_rmse:.6g}",
+                    f"{ratio:.3f}x",
+                    f"{mse_reduction:+.1f}%",
+                )
+            )
+        return rows
+
+    def format_table(rows: list[tuple[str, ...]]) -> str:
+        headers = (
+            "group",
+            "source",
+            "variable",
+            "n",
+            "initial RMSE",
+            "final RMSE",
+            "ratio",
+            "MSE reduction",
+        )
+        all_rows = [headers, *rows]
+        widths = [
+            max(len(row[column]) for row in all_rows)
+            for column in range(len(headers))
+        ]
+
+        def format_row(row: tuple[str, ...]) -> str:
+            cells = []
+            for column, value in enumerate(row):
+                if column >= 3:
+                    cells.append(value.rjust(widths[column]))
+                else:
+                    cells.append(value.ljust(widths[column]))
+            return "  ".join(cells)
+
+        separator = "  ".join("-" * width for width in widths)
+        return "\n".join(
+            [format_row(headers), separator]
+            + [format_row(row) for row in rows]
+        )
+
+    info_rows = []
+    debug_rows = []
+    for variable_mode, destination, suppress_single_variable in (
+        ("source", info_rows, False),
+        ("base", info_rows, True),
+        ("detail", debug_rows, True),
+    ):
+        destination.extend(make_rows(
+            aggregate(
+                initial_breakdown,
+                "unguided_squared_error",
+                variable_mode,
+            ),
+            aggregate(final_breakdown, "guided_squared_error", variable_mode),
+            suppress_single_variable=suppress_single_variable,
+        ))
+
+    if info_rows:
+        logging.info(
+            "Final SDA fit summary (normalized units; baseline is the first "
+            "unguided denoiser prediction):\n%s",
+            format_table(info_rows),
+        )
+    if debug_rows:
+        logging.debug(
+            "SDA pressure-level fit details:\n%s",
+            format_table(debug_rows),
+        )
 
 
 def compute_dense_observation_gradient(
@@ -2745,6 +2932,7 @@ def compute_sda_posterior_guidance(
         observation_count = tf.constant(0.0, dtype=tf.float32)
         background_squared_error = tf.constant(0.0, dtype=tf.float32)
         background_count = tf.constant(0.0, dtype=tf.float32)
+        detailed_fit: list[tuple[str, str, str, tf.Tensor, tf.Tensor]] = []
 
         if point_guidance is not None:
             predictions = point_guidance.operator(state)
@@ -2802,6 +2990,68 @@ def compute_sda_posterior_guidance(
                 observation_squared_error += block_squared_error
                 observation_count += block_count
 
+            selected_variables = tuple(
+                int(value)
+                for value in (
+                    metadata.selected_variables
+                    if metadata is not None
+                    else getattr(point_guidance.operator, "selected_vars", ())
+                )
+            )
+            block_by_variable = {
+                variable_index: block_index
+                for block_index, variable_index in enumerate(selected_variables)
+            }
+            diagnostic_slices = point_guidance.diagnostic_slices
+            if not diagnostic_slices:
+                diagnostic_slices = tuple(
+                    PointDiagnosticSlice(
+                        source_id="point_observations",
+                        variable_name=f"channel_{variable_index}",
+                        variable_index=variable_index,
+                        start=0,
+                        stop=(
+                            metadata.observation_counts[block_index]
+                            if metadata is not None
+                            else int(tf.shape(predictions[block_index])[1].numpy())
+                        ),
+                    )
+                    for block_index, variable_index in enumerate(selected_variables)
+                )
+            for diagnostic_slice in diagnostic_slices:
+                if diagnostic_slice.variable_index not in block_by_variable:
+                    raise ValueError(
+                        "Point diagnostic variable is not present in the observation operator."
+                    )
+                block_index = block_by_variable[diagnostic_slice.variable_index]
+                block_count = (
+                    metadata.observation_counts[block_index]
+                    if metadata is not None
+                    else int(tf.shape(predictions[block_index])[1].numpy())
+                )
+                if diagnostic_slice.stop > block_count:
+                    raise ValueError(
+                        "Point diagnostic slice extends beyond its observation block."
+                    )
+                residual = tf.cast(
+                    predictions[block_index][
+                        :, diagnostic_slice.start : diagnostic_slice.stop
+                    ]
+                    - observations[block_index][
+                        :, diagnostic_slice.start : diagnostic_slice.stop
+                    ],
+                    tf.float32,
+                )
+                detailed_fit.append(
+                    (
+                        diagnostic_slice.source_id,
+                        diagnostic_slice.variable_name,
+                        "observation",
+                        tf.reduce_sum(tf.square(residual)),
+                        tf.cast(tf.size(residual), tf.float32),
+                    )
+                )
+
         for dense_term in dense_guidance or ():
             channel_indices = tf.constant(
                 dense_term.channel_indices, dtype=tf.int32
@@ -2848,6 +3098,38 @@ def compute_sda_posterior_guidance(
                 observation_squared_error += term_squared_error
                 observation_count += term_count
 
+            if dense_term.variable_names:
+                for channel_offset, variable_name in enumerate(
+                    dense_term.variable_names
+                ):
+                    channel_squared_error = squared_error[..., channel_offset]
+                    channel_mask = valid_mask[..., channel_offset]
+                    detailed_fit.append(
+                        (
+                            dense_term.source_id,
+                            variable_name,
+                            dense_term.diagnostic_group,
+                            tf.reduce_sum(
+                                tf.where(
+                                    channel_mask,
+                                    channel_squared_error,
+                                    tf.zeros_like(channel_squared_error),
+                                )
+                            ),
+                            tf.reduce_sum(tf.cast(channel_mask, tf.float32)),
+                        )
+                    )
+            else:
+                detailed_fit.append(
+                    (
+                        dense_term.source_id,
+                        "all",
+                        dense_term.diagnostic_group,
+                        term_squared_error,
+                        term_count,
+                    )
+                )
+
         return (
             local_objective,
             point_squared_error,
@@ -2856,6 +3138,7 @@ def compute_sda_posterior_guidance(
             observation_count,
             background_squared_error,
             background_count,
+            tuple(detailed_fit),
         )
 
     before_fit = evaluate_guidance_fit(x_0)
@@ -2875,6 +3158,25 @@ def compute_sda_posterior_guidance(
     point_rmse = accumulated_rmse(after_fit[1], after_fit[2])
     observation_rmse = accumulated_rmse(after_fit[3], after_fit[4])
     background_rmse = accumulated_rmse(after_fit[5], after_fit[6])
+    before_detailed_fit = {
+        (source_id, variable_name, diagnostic_group): squared_error
+        for source_id, variable_name, diagnostic_group, squared_error, _
+        in before_fit[7]
+    }
+    fit_breakdown = tuple(
+        SDAFitBreakdown(
+            source_id=source_id,
+            variable_name=variable_name,
+            diagnostic_group=diagnostic_group,
+            unguided_squared_error=before_detailed_fit[
+                (source_id, variable_name, diagnostic_group)
+            ],
+            guided_squared_error=squared_error,
+            count=count,
+        )
+        for source_id, variable_name, diagnostic_group, squared_error, count
+        in after_fit[7]
+    )
     correction_rms = tf.sqrt(tf.reduce_mean(tf.square(correction)))
     finite_values = [
         local_reduction_percent,
@@ -2903,6 +3205,7 @@ def compute_sda_posterior_guidance(
         observation_rmse=observation_rmse,
         background_rmse=background_rmse,
         finite=finite,
+        fit_breakdown=fit_breakdown,
     )
     return guided_x_0, posterior_guidance_score, metrics
 

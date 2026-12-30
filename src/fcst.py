@@ -48,7 +48,9 @@ from transform import (
 )
 from score_based_da import (
     DenseGuidance,
+    PointDiagnosticSlice,
     PointGuidance,
+    SDAFitBreakdown,
     compute_sda_posterior_guidance,
     build_observation_operator,
     create_pseudo_station_locations,
@@ -57,6 +59,7 @@ from score_based_da import (
     compute_channel_guidance_scales,
     compute_effective_point_counts,
     compute_point_guidance_scales,
+    log_sda_fit_summary,
 )
 from observations import (
     DEFAULT_OBSERVATION_CONFIG,
@@ -426,6 +429,20 @@ class WeatherForecaster:
             num_inference_steps,
             "data assimilation" if is_da else "forecasting",
         )
+
+    def _state_channel_name(self, channel_index: int) -> str:
+        """Return a stable variable/level label for a flattened state channel."""
+        levels = list(self.metadata["levels"])
+        pressure_variables = list(self.metadata["pl_vars"])
+        pressure_channel_count = len(pressure_variables) * len(levels)
+        if channel_index < pressure_channel_count:
+            variable_index, level_index = divmod(channel_index, len(levels))
+            return f"{pressure_variables[variable_index]}@{levels[level_index]}"
+        surface_index = channel_index - pressure_channel_count
+        surface_variables = list(self.metadata["sfc_vars"])
+        if 0 <= surface_index < len(surface_variables):
+            return str(surface_variables[surface_index])
+        return f"channel_{channel_index}"
 
 
     def _init_channel_stats(self, ds_norm: xr.Dataset):
@@ -1032,6 +1049,7 @@ class WeatherForecaster:
             "observation": None,
             "background": None,
         }
+        initial_fit_breakdown: tuple[SDAFitBreakdown, ...] | None = None
         progress_bar = tqdm(
             tf.range(n_steps),
             total=int(n_steps),
@@ -1046,6 +1064,8 @@ class WeatherForecaster:
             x0_t, epsilon_t, metrics = predict_x0_and_epsilon(
                 X, Xn, t, collect_metrics=True
             )
+            if initial_fit_breakdown is None:
+                initial_fit_breakdown = metrics.fit_breakdown
 
             # Update progress bar postfix with metrics
             postfix = {
@@ -1118,6 +1138,9 @@ class WeatherForecaster:
                     Xn = ddim(Xn, epsilon_t, t, tm1, seed=member, eta=0.0)
                 else:
                     Xn = ddpm(Xn, epsilon_t, t, tm1, seed=member)
+
+        if initial_fit_breakdown is not None:
+            log_sda_fit_summary(initial_fit_breakdown, metrics.fit_breakdown)
 
         return Xn
 
@@ -1730,6 +1753,8 @@ class WeatherForecaster:
             observation_sets = []
             observation_variance_sets = []
             observation_guidance_scale_sets = []
+            point_diagnostic_slices = []
+            point_diagnostic_offsets: dict[int, int] = {}
             expected_analysis_time = init_datetime.replace(tzinfo=timezone.utc)
             model_batch = int(model_input.shape[0])
             for source in observation_config.enabled_sources:
@@ -1827,6 +1852,18 @@ class WeatherForecaster:
                         source.guidance_scale,
                         dtype=np.float32,
                     )
+                    diagnostic_start = point_diagnostic_offsets.get(channel, 0)
+                    diagnostic_stop = diagnostic_start + values.shape[1]
+                    point_diagnostic_slices.append(
+                        PointDiagnosticSlice(
+                            source_id=source.source_id,
+                            variable_name=self._state_channel_name(channel),
+                            variable_index=channel,
+                            start=diagnostic_start,
+                            stop=diagnostic_stop,
+                        )
+                    )
+                    point_diagnostic_offsets[channel] = diagnostic_stop
 
                 point_paths.append(point_path)
                 station_location_sets.append((station_groups, locations_per_var))
@@ -2029,6 +2066,7 @@ class WeatherForecaster:
                     variance=R_obs,
                     gamma=0.01,
                     guidance_scale=guidance_scale,
+                    diagnostic_slices=tuple(point_diagnostic_slices),
                 )
                 if y_obs is not None
                 else None
@@ -2044,6 +2082,7 @@ class WeatherForecaster:
                         gamma=0.03,
                         guidance_scale=background_guidance_scale,
                         diagnostic_group="background",
+                        source_id="background",
                     )
                 )
             if x_goes is not None:
@@ -2059,6 +2098,10 @@ class WeatherForecaster:
                             "goes_abi"
                         ).guidance_scale,
                         mask=goes_mask,
+                        source_id="goes_abi",
+                        variable_names=tuple(
+                            f"C{band:02d}" for band in range(7, 17)
+                        ),
                     )
                 )
             if x_mrms is not None:
@@ -2072,6 +2115,8 @@ class WeatherForecaster:
                             "mrms"
                         ).guidance_scale,
                         mask=mrms_mask,
+                        source_id="mrms",
+                        variable_names=("REFC",),
                     )
                 )
             if x_mrms_qpe is not None:
@@ -2085,6 +2130,8 @@ class WeatherForecaster:
                             "mrms_qpe"
                         ).guidance_scale,
                         mask=mrms_qpe_mask,
+                        source_id="mrms_qpe",
+                        variable_names=("APCP",),
                     )
                 )
 
