@@ -227,7 +227,7 @@
         "archive_root": "/madisPublic1/data/archive",
         "realtime_root": "/madisPublic1/data",
         "dataset_path": "point/maritime/netcdf",
-        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
+        "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"],
         "surface_level": 20.0,
         "download_attempts": 3,
         "download_retry_seconds": 5,

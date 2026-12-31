@@ -12,6 +12,8 @@ from typing import Callable
 import numpy as np
 import xarray as xr
 
+from transform import log_transform_array
+
 from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
 from ..grids import (
@@ -38,9 +40,16 @@ _DEFAULT_ENDPOINT = "https://madis-data.ncep.noaa.gov"
 _DEFAULT_ARCHIVE_ROOT = "/madisPublic1/data/archive"
 _DEFAULT_DATASET_PATH = "point/maritime/netcdf"
 _DEFAULT_PROVIDER = "NOAA MADIS public maritime archive"
-_SUPPORTED_VARIABLES = frozenset({"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"})
+_SUPPORTED_VARIABLES = frozenset(
+    {"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"}
+)
 _REJECTED_QC = frozenset({"X", "Q", "B", "k"})
-_SOURCE_FIELDS = {"T2M": ("temperature", "temperatureDD"), "D2M": ("dewpoint", "dewpointDD"), "MSLMA": ("seaLevelPress", "seaLevelPressDD")}
+_SOURCE_FIELDS = {
+    "T2M": ("temperature", "temperatureDD"),
+    "D2M": ("dewpoint", "dewpointDD"),
+    "MSLMA": ("seaLevelPress", "seaLevelPressDD"),
+    "VIS": ("visibility", "visibilityDD"),
+}
 
 
 class MadisMaritimeAvailabilityError(RuntimeError):
@@ -235,6 +244,8 @@ def prepare_madis_maritime_observations(
                         report_values[variable] = value
                     elif variable == "MSLMA" and 80000 <= value <= 110000:
                         report_values[variable] = value
+                    elif variable == "VIS" and value >= 0.0:
+                        report_values[variable] = value
                 wind_is_valid = (
                     np.isfinite(speed[index])
                     and 0 <= speed[index] <= 100
@@ -337,8 +348,14 @@ def prepare_madis_maritime_observations(
             mean, standard_deviation = surface_normalization_stats(
                 normalization, variable
             )
+            physical_values = np.asarray(physical[channel], dtype=np.float32)
+            model_values = (
+                log_transform_array(physical_values).astype(np.float32)
+                if variable == "VIS"
+                else physical_values
+            )
             values[channel] = normalized_point_arrays(
-                np.asarray(physical[channel], dtype=np.float32),
+                model_values,
                 mean,
                 standard_deviation,
             )
@@ -366,6 +383,11 @@ def prepare_madis_maritime_observations(
                 "nearest_to_analysis_per_station_in_window_and_received_no_later_than_window_end"
             ),
             "madis_qc_rejected_descriptors": sorted(_REJECTED_QC),
+            "transforms": {"VIS": "log1p"} if "VIS" in variables else {},
+            "visibility_processing": (
+                "MADIS maritime visibility in metres with non-negative values "
+                "passing summary QC, then log1p"
+            ),
             "normalization_file": str(normalization_path),
         },
     )

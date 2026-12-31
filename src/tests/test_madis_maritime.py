@@ -21,6 +21,7 @@ from observations.sources.madis_maritime import (
     prepare_madis_maritime_observations,
 )
 from observations.sources._normalization import surface_normalization_stats
+from transform import log_transform_array
 
 UTC = timezone.utc
 ANALYSIS = datetime(2024, 5, 6, 23, 30, tzinfo=UTC)
@@ -31,7 +32,7 @@ def config(after_minutes: int = 0) -> ObservationSourceConfig:
         source_id="madis_maritime", source_type="madis_maritime", representation=ObservationKind.POINT,
         variance_scale=0.2,
         assimilation_window=AssimilationWindowConfig(75, after_minutes),
-        options={"dataset_path": "point/maritime/netcdf", "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"],
+        options={"dataset_path": "point/maritime/netcdf", "variables": ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"],
                  "surface_level": 20, "download_attempts": 1, "download_retry_seconds": 0},
     )
 
@@ -48,6 +49,7 @@ def write_raw(path: Path) -> None:
         "temperature": (("recNum",), [290.0, 300.0]), "temperatureDD": (("recNum",), np.asarray([b"G", b"G"])),
         "dewpoint": (("recNum",), [285.0, 295.0]), "dewpointDD": (("recNum",), np.asarray([b"G", b"G"])),
         "seaLevelPress": (("recNum",), [101000.0, 102000.0]), "seaLevelPressDD": (("recNum",), np.asarray([b"G", b"G"])),
+        "visibility": (("recNum",), [2400.0, 500.0]), "visibilityDD": (("recNum",), np.asarray([b"C", b"X"])),
     })
     dataset.to_netcdf(path)
 
@@ -66,7 +68,7 @@ class MadisMaritimeTest(unittest.TestCase):
             directory = Path(name); raw = directory / "raw.nc"; write_raw(raw)
             grid = directory / "grid.npz"; np.savez(grid, lats=np.asarray([[39, 39], [40, 40]], dtype="f4"), lons=np.asarray([[-101, -100], [-101, -100]], dtype="f4"))
             normalization = directory / "normalization.nc"; stats = np.asarray([0, 2, -1e9, 1e9], dtype="f4")
-            xr.Dataset({value: (("stat",), stats) for value in ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"]}).to_netcdf(normalization)
+            xr.Dataset({value: (("stat",), stats) for value in ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"]}).to_netcdf(normalization)
             output = directory / "obs.npz"
             observations = prepare_madis_maritime_observations(MadisMaritimeAsset((raw,), ("test",), ANALYSIS), ANALYSIS, grid, normalization, output, config())
             expected_u, expected_v = rotate_earth_winds_to_hrrr_grid(
@@ -75,7 +77,12 @@ class MadisMaritimeTest(unittest.TestCase):
             np.testing.assert_allclose(observations.values[124], [expected_u / 2.0], atol=1e-6)
             np.testing.assert_allclose(observations.values[125], [expected_v / 2.0], atol=1e-6)
             np.testing.assert_allclose(observations.values[123], [[145.0]])
+            np.testing.assert_allclose(
+                observations.values[133],
+                [log_transform_array(np.asarray([2400.0], dtype=np.float32)) / 2.0],
+            )
             self.assertEqual(observations.metadata.attributes["platform_types"], [1])
+            self.assertEqual(observations.metadata.attributes["transforms"], {"VIS": "log1p"})
             self.assertTrue(output.is_file())
 
     def test_prepare_accepts_receipts_through_window_end(self) -> None:
@@ -94,7 +101,7 @@ class MadisMaritimeTest(unittest.TestCase):
             xr.Dataset(
                 {
                     value: (("stat",), stats)
-                    for value in ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"]
+                    for value in ["T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"]
                 }
             ).to_netcdf(normalization)
             observations = prepare_madis_maritime_observations(
@@ -106,6 +113,7 @@ class MadisMaritimeTest(unittest.TestCase):
                 config(after_minutes=30),
             )
             self.assertEqual(observations.values[123].shape, (1, 2))
+            self.assertEqual(observations.values[133].shape, (1, 1))
 
     def test_permanent_http_error_is_not_retried(self) -> None:
         attempts = 0
