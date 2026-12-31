@@ -6,7 +6,7 @@ This directory defines the configuration and on-disk contracts used to bring obs
 - **MRMS dense composite reflectivity** through a complete low-latency download, quality pairing, regrid, normalize, serialize, and forecast-loading path.
 - **NOAA AWC METAR point observations** through decoded-JSON retrieval, causal report selection, HRRR grid mapping, normalization, serialization, and forecast loading.
 - **NOAA MADIS radiosonde point observations** through public hourly archive retrieval, MADIS QC filtering, pressure-level interpolation, normalization, serialization, and forecast loading.
-- **NOAA MADIS mesonet point observations** with restriction-aware filtering and receipt-time causality when available.
+- **NOAA MADIS mesonet point observations** with restriction-aware filtering, receipt-time causality, censored-visibility filtering, and surface-field preparation.
 - **NOAA NDBC maritime point observations** from public active-station and real-time standard-meteorological feeds.
 - **MADIS archived ACARS point observations** as an access-dependent source enabled by default.
 - **NEXRAD Level III VAD/VWP winds** through public native-product retrieval, Product 48 decoding, fit-residual QC, explicit height mapping, normalization, and serialization.
@@ -257,6 +257,22 @@ For each station, the sounding nearest to analysis time inside the configured wi
 The model channel index is computed from its variable-major pressure layout: `UGRD`, `VGRD`, `VVEL`, `TMP`, `HGT`, and `SPFH`, each with all 20 levels. Those pressure levels are fixed by `observations.channels.PRESSURE_LEVELS_HPA` rather than duplicated in source configuration. Radiosondes do not populate `VVEL`. Values are normalized with per-variable, per-level training statistics. Configured physical-space error standard deviations are divided by the corresponding training standard deviation and squared before storage. Metadata preserves stations, sounding times, levels, variables, interpolation policy, source URLs, and QC policy.
 
 The default uncertainty values are conservative starting points, not reused PREPBUFR weights. They should be calibrated against innovations and should eventually include representativeness, observation-age, terrain, vertical-interpolation, and duplicate-density inflation.
+
+## MADIS integrated mesonet processing
+
+MADIS mesonet preparation applies receipt-time causality, data-restriction policy,
+summary QC descriptors, nearest-report-per-provider-station selection, and HRRR
+domain filtering. Visibility is read from the native `visibility` field in metres
+and uses `visibilityDD` summary QC. Values matching a configured reporting ceiling
+are treated as right-censored and omitted rather than assimilated as exact
+measurements. Retained values receive the model's `log(1 + VIS)` transform before
+normalization.
+
+`options.visibility_censored_values_meters` lists known ceiling values independent
+of provider. `options.visibility_censored_value_tolerance_meters` supplies the
+absolute matching tolerance used to accommodate unit conversion and storage
+rounding. The defaults were inferred from repeated value spikes in the available
+MADIS files and should be revised if reporting behavior changes.
 
 ## NEXRAD VAD Wind Profile processing
 

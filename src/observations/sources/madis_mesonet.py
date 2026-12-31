@@ -15,11 +15,13 @@ from datetime import datetime, timedelta, timezone
 import logging
 import math
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Sequence
 import warnings
 
 import numpy as np
 import xarray as xr
+
+from transform import log_transform_array
 
 from ..channels import surface_channel_indices
 from ..config import ObservationSourceConfig
@@ -49,12 +51,23 @@ _DEFAULT_ENDPOINT = "https://madis-data.ncep.noaa.gov"
 _DEFAULT_ARCHIVE_ROOT = "/madisPublic1/data/archive"
 _DEFAULT_DATASET_PATH = "LDAD/mesonet/netCDF"
 _DEFAULT_PROVIDER = "NOAA MADIS public integrated mesonet archive"
-_SUPPORTED_VARIABLES = frozenset({"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA"})
+_DEFAULT_VISIBILITY_CENSORED_VALUES_METERS = (
+    1931.0,
+    2000.0,
+    16093.44,
+    20000.0,
+    100000.0,
+)
+_DEFAULT_VISIBILITY_CENSORED_VALUE_TOLERANCE_METERS = 10.0
+_SUPPORTED_VARIABLES = frozenset(
+    {"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"}
+)
 _REJECTED_QC = frozenset({"X", "Q", "B", "k"})
 _SOURCE_FIELDS = {
     "T2M": ("temperature", "temperatureDD"),
     "D2M": ("dewpoint", "dewpointDD"),
     "MSLMA": ("seaLevelPressure", "seaLevelPressureDD"),
+    "VIS": ("visibility", "visibilityDD"),
 }
 _RESTRICTION_DESCRIPTIONS = {
     0: "no restrictions",
@@ -218,6 +231,48 @@ def _record_identity(provider: str, provider_id: str, station_id: str, index: in
     return f"{provider.strip()}:{identifier}" if provider.strip() else identifier
 
 
+def _configured_visibility_censoring(
+    config: ObservationSourceConfig,
+) -> tuple[tuple[float, ...], float]:
+    raw_values = config.options.get(
+        "visibility_censored_values_meters",
+        _DEFAULT_VISIBILITY_CENSORED_VALUES_METERS,
+    )
+    if not isinstance(raw_values, Sequence) or isinstance(raw_values, (str, bytes)):
+        raise ValueError(
+            "MADIS mesonet visibility_censored_values_meters must be a sequence."
+        )
+    censored_values = tuple(float(value) for value in raw_values)
+    if any(not np.isfinite(value) or value < 0.0 for value in censored_values):
+        raise ValueError(
+            "MADIS mesonet visibility censored values must be finite and "
+            "non-negative."
+        )
+    tolerance = float(
+        config.options.get(
+            "visibility_censored_value_tolerance_meters",
+            _DEFAULT_VISIBILITY_CENSORED_VALUE_TOLERANCE_METERS,
+        )
+    )
+    if not np.isfinite(tolerance) or tolerance < 0.0:
+        raise ValueError(
+            "MADIS mesonet visibility_censored_value_tolerance_meters must be "
+            "finite and non-negative."
+        )
+    return censored_values, tolerance
+
+
+def _visibility_is_censored(
+    visibility: float,
+    censored_values: Sequence[float],
+    tolerance: float,
+) -> bool:
+    return any(
+        abs(visibility - censored_value) <= tolerance
+        for censored_value in censored_values
+    )
+
+
 def _read_reports(
     paths: Iterable[Path],
     analysis_time: datetime,
@@ -228,6 +283,9 @@ def _read_reports(
     end = analysis + timedelta(minutes=config.assimilation_window.after_minutes)
     require_received = bool(config.options.get("require_received_time", True))
     allow_restricted = bool(config.options.get("allow_restricted_data", False))
+    visibility_censored_values, visibility_censored_tolerance = (
+        _configured_visibility_censoring(config)
+    )
     selected: dict[str, dict[str, Any]] = {}
     licenses: set[str] = set()
     pwv_metadata: dict[str, Any] = {
@@ -343,6 +401,21 @@ def _read_reports(
                         values["MSLMA"] = float(pressure)
                         qc["MSLMA"] = source_qc["MSLMA"][index]
 
+                    provider = providers[index].replace("\x00", "").strip()
+                    visibility = source_values["VIS"][index]
+                    if (
+                        np.isfinite(visibility)
+                        and visibility >= 0.0
+                        and not _visibility_is_censored(
+                            visibility,
+                            visibility_censored_values,
+                            visibility_censored_tolerance,
+                        )
+                        and _qc_passes(source_qc["VIS"][index])
+                    ):
+                        values["VIS"] = float(visibility)
+                        qc["VIS"] = source_qc["VIS"][index]
+
                     speed = wind_speed[index]
                     direction = wind_direction[index]
                     speed_ok = (
@@ -363,11 +436,11 @@ def _read_reports(
                         qc["VGRD10M"] = qc["UGRD10M"]
 
                     identity = _record_identity(
-                        providers[index], provider_ids[index], station_ids[index], index
+                        provider, provider_ids[index], station_ids[index], index
                     )
                     record = {
                         "identity": identity,
-                        "provider": providers[index],
+                        "provider": provider,
                         "provider_id": provider_ids[index],
                         "station_id": station_ids[index],
                         "station_type": station_types[index],
@@ -439,6 +512,9 @@ def prepare_madis_mesonet_observations(
     """Prepare QC-passing surface fields as normalized HRRR point observations."""
     _validate_source(config, "preparation")
     variables, channel_indices = _configured_variables(config)
+    visibility_censored_values, visibility_censored_tolerance = (
+        _configured_visibility_censoring(config)
+    )
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level) or surface_level < 0.0:
         raise ValueError("MADIS mesonet surface_level must be finite and non-negative.")
@@ -495,6 +571,11 @@ def prepare_madis_mesonet_observations(
                 [reports[index]["values"][variable] for index in indices],
                 dtype=np.float32,
             )
+            model_space = (
+                log_transform_array(physical).astype(np.float32)
+                if variable == "VIS"
+                else physical
+            )
             locations[channel] = np.column_stack(
                 (
                     coordinates[indices, 0],
@@ -502,9 +583,9 @@ def prepare_madis_mesonet_observations(
                     np.full(len(indices), surface_level, dtype=np.float32),
                 )
             ).astype(np.float32)
-            values[channel] = ((physical - mean) / standard_deviation)[None, :].astype(
-                np.float32
-            )
+            values[channel] = ((model_space - mean) / standard_deviation)[
+                None, :
+            ].astype(np.float32)
             records_by_channel[str(channel)] = [
                 {
                     "provider": reports[index]["provider"],
@@ -576,6 +657,17 @@ def prepare_madis_mesonet_observations(
                 str(key): value for key, value in _RESTRICTION_DESCRIPTIONS.items()
             },
             "madis_qc_rejected_descriptors": sorted(_REJECTED_QC),
+            "transforms": {"VIS": "log1p"} if "VIS" in variables else {},
+            "visibility_processing": (
+                "MADIS visibility in metres excluding configured censored "
+                "values within an absolute tolerance, then log1p"
+            ),
+            "visibility_censored_values_meters": list(
+                visibility_censored_values
+            ),
+            "visibility_censored_value_tolerance_meters": (
+                visibility_censored_tolerance
+            ),
             "gps_met": gps_met,
             "normalization_file": str(normalization_path),
             "time_selection": "nearest_to_analysis_per_provider_station_received_before_window_end",
