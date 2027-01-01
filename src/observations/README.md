@@ -224,11 +224,14 @@ The AWC Data API retains only the previous 30 days. When an uncached analysis fa
 1. Converts temperature and dewpoint from Celsius to kelvin.
 2. Converts wind speed from knots and meteorological direction into eastward/northward metres per second. Variable-direction winds are omitted; calm winds remain zero.
 3. Uses reported `slp` for `MSLMA`, converted from hPa to Pa. Altimeter setting is never substituted for sea-level pressure.
-4. Converts AWC `visib` and IEM `vsby` from statute miles to metres. Capped values such as AWC `10+` are retained at their reported lower bound, then transformed with `log(1 + VIS)` to match the model visibility channel.
-5. Projects station latitude/longitude directly into HRRR's Lambert conformal coordinate system and converts projected distance to fractional `(y, x)` grid coordinates. Stations outside the rectangular HRRR domain are rejected; coordinates inside the domain are not rounded or snapped to grid points.
-6. Normalizes `T2M`, `D2M`, `UGRD10M`, `VGRD10M`, available `MSLMA`, and transformed `VIS` with the training statistics.
-7. Omits variances because the feed does not provide a genuine error variance for every retained observation; the forecast applies `variance_scale` at assimilation time.
-8. Writes station IDs, per-channel observation/receipt times, fractional grid coordinates, and API provenance in canonical metadata.
+4. Reverses AWC `altim` or IEM `alti` through the standard-atmosphere station-elevation reduction to obtain station pressure, then hydrostatically translates it with observed virtual temperature to bilinearly sampled HRRR terrain for `PRES`. Reports with missing temperature/elevation or a station-model terrain difference above the configured limit are omitted.
+5. Maps the greatest reported cloud amount to `TCDC` using category midpoints (`SKC=0`, `FEW=18.75`, `SCT=43.75`, `BKN=75`, and `OVC`/vertical visibility `=100` percent). Automated or threshold-based `CLR`, `CAVOK`, `NSC`, and `NCD` reports are omitted rather than treated as exact zero total cloud because they can be right-censored by the reporting limit.
+6. Derives `HGTCC` from the lowest BKN, OVC, or vertical-visibility layer. Cloud bases in feet AGL are added to station elevation, converted from geometric MSL height to geopotential metres, and transformed with `log(1 + HGTCC)`.
+7. Converts AWC `visib` and IEM `vsby` from statute miles to metres. Capped values such as AWC `10+` are omitted as right-censored; uncensored values are transformed with `log(1 + VIS)` to match the model visibility channel.
+8. Projects station latitude/longitude directly into HRRR's Lambert conformal coordinate system and converts projected distance to fractional `(y, x)` grid coordinates. Stations outside the rectangular HRRR domain are rejected; coordinates inside the domain are not rounded or snapped to grid points.
+9. Normalizes configured variables with the training statistics.
+10. Omits variances because the feed does not provide a genuine error variance for every retained observation; the forecast applies `variance_scale` at assimilation time.
+11. Writes station IDs, per-channel observation/receipt times, fractional grid coordinates, pressure-adjustment details, and API provenance in canonical metadata.
 
 Surface channel indices are derived from each configured variable name using the canonical model layout in `observations/channels.py`; observation-source configuration does not duplicate or override that mapping. `options.surface_level` controls the vertical coordinate assigned to surface observations.
 

@@ -52,7 +52,7 @@ from observations.sources import (
     wind_components,
 )
 from observations.sources._availability import availability_cutoff
-from observations.sources.metar import _visibility_meters
+from observations.sources.metar import _physical_values, _visibility_meters
 
 
 MODEL_PRESSURE_LEVELS = [
@@ -833,6 +833,38 @@ class MetarSourceTest(unittest.TestCase):
         self.assertIsNone(_visibility_meters("10+"))
         self.assertIsNone(_visibility_meters(15.0))
 
+    def test_cloud_categories_preserve_ceiling_and_censor_automated_clear(self) -> None:
+        automated_clear = _physical_values(
+            {"elev": 100.0, "clouds": [{"cover": "CLR"}]}
+        )
+        self.assertNotIn("TCDC", automated_clear)
+        self.assertNotIn("HGTCC", automated_clear)
+
+        manual_clear = _physical_values(
+            {"elev": 100.0, "clouds": [{"cover": "SKC"}]}
+        )
+        self.assertEqual(manual_clear["TCDC"], 0.0)
+        self.assertNotIn("HGTCC", manual_clear)
+
+        layered = _physical_values(
+            {
+                "elev": 100.0,
+                "clouds": [
+                    {"cover": "SCT", "base": 1000},
+                    {"cover": "BKN", "base": 3000},
+                    {"cover": "OVC", "base": 8000},
+                ],
+            }
+        )
+        self.assertEqual(layered["TCDC"], 100.0)
+        geometric_height_m = 100.0 + 3000.0 * 0.3048
+        expected_ceiling = (
+            6_356_766.0
+            * geometric_height_m
+            / (6_356_766.0 + geometric_height_m)
+        )
+        self.assertAlmostEqual(layered["HGTCC"], expected_ceiling)
+
     @staticmethod
     def config(*, after_minutes: int = 0, **options) -> ObservationSourceConfig:
         merged_options = {
@@ -1023,9 +1055,12 @@ class MetarSourceTest(unittest.TestCase):
     def test_download_uses_iem_archive_outside_awc_retention(self) -> None:
         analysis = datetime(2024, 5, 7, tzinfo=timezone.utc)
         body = (
-            "station,valid,lon,lat,tmpf,dwpf,drct,sknt,mslp,vsby\n"
-            "AAA,2024-05-06 23:55,-100.0000,40.0000,50.00,41.00,270.00,10.00,1012.3,7.00\n"
-            "OUT,2024-05-06 23:55,-10.0000,40.0000,70.00,50.00,180.00,5.00,1010.0,10.00\n"
+            "station,valid,lon,lat,elevation,tmpf,dwpf,drct,sknt,mslp,alti,vsby,"
+            "skyc1,skyl1,skyc2,skyl2,skyc3,skyl3,skyc4,skyl4\n"
+            "AAA,2024-05-06 23:55,-100.0000,40.0000,300.00,50.00,41.00,270.00,"
+            "10.00,1012.3,29.92,7.00,SCT,2000.00,BKN,5000.00,,,,\n"
+            "OUT,2024-05-06 23:55,-10.0000,40.0000,50.00,70.00,50.00,180.00,"
+            "5.00,1010.0,29.80,10.00,CLR,,,,,,,\n"
         ).encode()
         calls = []
 
@@ -1051,6 +1086,9 @@ class MetarSourceTest(unittest.TestCase):
         self.assertIn("ets=2024-05-07T00%3A01%3A00Z", calls[0][0])
         self.assertIn("report_type=3&report_type=4", calls[0][0])
         self.assertIn("data=vsby", calls[0][0])
+        self.assertIn("data=alti", calls[0][0])
+        self.assertIn("data=skyc1", calls[0][0])
+        self.assertIn("elev=yes", calls[0][0])
         self.assertEqual(asset.provider, "Iowa Environmental Mesonet ASOS archive")
         self.assertEqual(cached["schema"], "iem-asos-metar-cache-v1")
         self.assertEqual([report["icaoId"] for report in cached["reports"]], ["AAA"])
@@ -1058,7 +1096,91 @@ class MetarSourceTest(unittest.TestCase):
         self.assertAlmostEqual(cached["reports"][0]["dewp"], 5.0)
         self.assertEqual(cached["reports"][0]["slp"], 1012.3)
         self.assertEqual(cached["reports"][0]["visib"], 7.0)
+        self.assertAlmostEqual(cached["reports"][0]["altim"], 1013.2075, places=4)
+        self.assertEqual(cached["reports"][0]["elev"], 300.0)
+        self.assertEqual(
+            cached["reports"][0]["clouds"],
+            [
+                {"cover": "SCT", "base": 2000.0},
+                {"cover": "BKN", "base": 5000.0},
+            ],
+        )
         self.assertTrue(cached["reports"][0]["receiptTimeEstimated"])
+
+    def test_prepare_derives_pressure_cloud_cover_and_ceiling(self) -> None:
+        analysis = datetime(2024, 5, 6, 23, tzinfo=timezone.utc)
+        report = self.report(
+            "KAAA",
+            datetime(2024, 5, 6, 22, 55, tzinfo=timezone.utc),
+            datetime(2024, 5, 6, 22, 58, tzinfo=timezone.utc),
+            temp=10.0,
+            dewp=5.0,
+            altim=1000.0,
+            elev=100.0,
+            clouds=[
+                {"cover": "SCT", "base": 1500},
+                {"cover": "BKN", "base": 3000},
+                {"cover": "OVC", "base": 8000},
+            ],
+            lat=39.5,
+            lon=-100.5,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            raw_path = directory / "awc_metar_20240506T230000Z.json"
+            raw_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "noaa-awc-metar-cache-v1",
+                        "request_url": "https://example.test/metar",
+                        "retrieved_at": "2024-05-06T23:05:00Z",
+                        "reports": [report],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            grid_path = directory / "grid.npz"
+            np.savez(
+                grid_path,
+                lats=np.asarray([[39.0, 39.0], [40.0, 40.0]], dtype=np.float32),
+                lons=np.asarray([[-101.0, -100.0], [-101.0, -100.0]], dtype=np.float32),
+                OROG_raw=np.full((2, 2), 200.0, dtype=np.float32),
+            )
+            normalization_path = directory / "normalization.nc"
+            xr.Dataset(
+                {
+                    "PRES": ("stat", [0.0, 1.0]),
+                    "TCDC": ("stat", [0.0, 1.0]),
+                    "HGTCC": ("stat", [0.0, 1.0]),
+                }
+            ).to_netcdf(normalization_path)
+            output_path = directory / "metar_obs.npz"
+            observations = prepare_metar_observations(
+                MetarAsset(
+                    raw_path,
+                    "https://example.test/metar",
+                    datetime(2024, 5, 6, 23, 5, tzinfo=timezone.utc),
+                ),
+                analysis,
+                grid_path,
+                normalization_path,
+                output_path,
+                self.config(variables=["PRES", "TCDC", "HGTCC"]),
+            )
+
+        self.assertEqual(observations.channels, (120, 129, 135))
+        self.assertAlmostEqual(float(observations.values[120][0, 0]), 97635.94, places=1)
+        self.assertEqual(float(observations.values[129][0, 0]), 100.0)
+        self.assertAlmostEqual(float(observations.values[135][0, 0]), 6.922878, places=5)
+        pressure_details = observations.metadata.attributes[
+            "surface_pressure_details_by_channel"
+        ]["120"][0]
+        self.assertAlmostEqual(pressure_details["station_pressure_pa"], 98817.12, places=1)
+        self.assertEqual(pressure_details["station_elevation_m"], 100.0)
+        self.assertEqual(pressure_details["model_elevation_m"], 200.0)
+        self.assertEqual(
+            observations.metadata.attributes["transforms"], {"HGTCC": "log1p"}
+        )
 
     def test_fractional_hrrr_coordinates(self) -> None:
         grid_lats = np.asarray([[39.0, 39.0], [40.0, 40.0]], dtype=np.float32)

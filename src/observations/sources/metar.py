@@ -36,7 +36,9 @@ from ..config import ObservationSourceConfig
 from ..grids import (
     lat_lon_to_hrrr_fractional_coordinates,
     load_hrrr_grid,
+    load_hrrr_orography,
     rotate_earth_winds_to_hrrr_grid,
+    sample_grid_bilinear,
 )
 from ..schema import (
     ObservationKind,
@@ -48,6 +50,7 @@ from ..schema import (
 )
 from ._normalization import surface_normalization_stats
 from ._point_common import nearest_time_key
+from ._surface_pressure import adjust_station_pressure_to_model_surface
 
 
 LOGGER = logging.getLogger(__name__)
@@ -55,9 +58,26 @@ _AWC_METAR_ENDPOINT = "https://aviationweather.gov/api/data/metar"
 _IEM_ASOS_ENDPOINT = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 _KNOTS_TO_METERS_PER_SECOND = 0.5144444444444445
 _STATUTE_MILES_TO_METERS = 1609.344
+_FEET_TO_METERS = 0.3048
+_INCHES_MERCURY_TO_HECTOPASCALS = 33.8638866667
+_STANDARD_PRESSURE_HPA = 1013.25
+_STANDARD_TEMPERATURE_K = 288.15
+_STANDARD_LAPSE_RATE_K_M = 0.0065
+_ALTIMETER_EXPONENT = 287.05 * _STANDARD_LAPSE_RATE_K_M / 9.80665
+_GEOPOTENTIAL_EARTH_RADIUS_M = 6_356_766.0
 _DEFAULT_MAXIMUM_ASSIMILATED_VISIBILITY_MILES = 10.0
 _SUPPORTED_VARIABLES = frozenset(
-    {"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"}
+    {
+        "PRES",
+        "T2M",
+        "D2M",
+        "UGRD10M",
+        "VGRD10M",
+        "MSLMA",
+        "TCDC",
+        "VIS",
+        "HGTCC",
+    }
 )
 
 
@@ -167,7 +187,9 @@ def _parse_iem_asos_csv(body: bytes, bbox: Sequence[float]) -> list[dict[str, An
 
     reader = csv.DictReader(io.StringIO("\n".join(lines)))
     required_columns = {
-        "station", "valid", "lon", "lat", "tmpf", "dwpf", "drct", "sknt", "mslp", "vsby"
+        "station", "valid", "lon", "lat", "elevation", "tmpf", "dwpf",
+        "drct", "sknt", "mslp", "alti", "vsby", "skyc1", "skyl1",
+        "skyc2", "skyl2", "skyc3", "skyl3", "skyc4", "skyl4",
     }
     if reader.fieldnames is None or not required_columns.issubset(reader.fieldnames):
         raise ValueError(
@@ -204,6 +226,28 @@ def _parse_iem_asos_csv(body: bytes, bbox: Sequence[float]) -> list[dict[str, An
             "lat": latitude,
             "lon": longitude,
         }
+        elevation = _finite_number(row.get("elevation"))
+        if elevation is not None:
+            report["elev"] = elevation
+        altimeter_inches = _finite_number(row.get("alti"))
+        if altimeter_inches is not None:
+            report["altim"] = (
+                altimeter_inches * _INCHES_MERCURY_TO_HECTOPASCALS
+            )
+        clouds: list[dict[str, Any]] = []
+        for layer in range(1, 5):
+            cover = str(row.get(f"skyc{layer}", "")).strip().upper()
+            if not cover or cover == "///":
+                continue
+            base = _finite_number(row.get(f"skyl{layer}"))
+            cloud: dict[str, Any] = {"cover": cover}
+            if base is not None:
+                cloud["base"] = base
+            clouds.append(cloud)
+            if cover in {"VV", "OVX"} and base is not None:
+                report["vertVis"] = base
+        if clouds:
+            report["clouds"] = clouds
         for source_name, target_name in (
             ("drct", "wdir"),
             ("sknt", "wspd"),
@@ -245,13 +289,22 @@ def _iem_request_url(
         ("data", "drct"),
         ("data", "sknt"),
         ("data", "mslp"),
+        ("data", "alti"),
         ("data", "vsby"),
+        ("data", "skyc1"),
+        ("data", "skyl1"),
+        ("data", "skyc2"),
+        ("data", "skyl2"),
+        ("data", "skyc3"),
+        ("data", "skyl3"),
+        ("data", "skyc4"),
+        ("data", "skyl4"),
         ("sts", format_utc(window_start)),
         ("ets", format_utc(request_end)),
         ("tz", "Etc/UTC"),
         ("format", "onlycomma"),
         ("latlon", "yes"),
-        ("elev", "no"),
+        ("elev", "yes"),
         ("missing", "empty"),
         ("trace", "empty"),
         ("direct", "no"),
@@ -561,6 +614,96 @@ def _visibility_meters(
     return visibility_miles * _STATUTE_MILES_TO_METERS
 
 
+def _station_pressure_from_altimeter(
+    altimeter_hpa: Any,
+    station_elevation_m: Any,
+) -> float | None:
+    """Reverse the METAR standard-atmosphere reduction to station pressure."""
+    altimeter = _finite_number(altimeter_hpa)
+    elevation = _finite_number(station_elevation_m)
+    if (
+        altimeter is None
+        or elevation is None
+        or not 800.0 <= altimeter <= 1100.0
+        or not -500.0 <= elevation <= 10000.0
+    ):
+        return None
+    reduced_term = (
+        altimeter**_ALTIMETER_EXPONENT
+        - _STANDARD_PRESSURE_HPA**_ALTIMETER_EXPONENT
+        * _STANDARD_LAPSE_RATE_K_M
+        * elevation
+        / _STANDARD_TEMPERATURE_K
+    )
+    if reduced_term <= 0.0:
+        return None
+    pressure_hpa = reduced_term ** (1.0 / _ALTIMETER_EXPONENT)
+    return pressure_hpa * 100.0 if 450.0 <= pressure_hpa <= 1100.0 else None
+
+
+def _cloud_layers(report: Mapping[str, Any]) -> tuple[tuple[str, float | None], ...]:
+    raw_clouds = report.get("clouds")
+    if not isinstance(raw_clouds, Sequence) or isinstance(raw_clouds, (str, bytes)):
+        return ()
+    layers: list[tuple[str, float | None]] = []
+    for raw_cloud in raw_clouds:
+        if not isinstance(raw_cloud, Mapping):
+            continue
+        cover = str(raw_cloud.get("cover", "")).strip().upper()
+        if not cover:
+            continue
+        layers.append((cover, _finite_number(raw_cloud.get("base"))))
+    return tuple(layers)
+
+
+def _total_cloud_cover_percent(report: Mapping[str, Any]) -> float | None:
+    """Map the greatest reported non-clear METAR cloud amount to percent."""
+    cover_percent = {
+        "SKC": 0.0,
+        "FEW": 18.75,
+        "SCT": 43.75,
+        "BKN": 75.0,
+        "OVC": 100.0,
+        "OVX": 100.0,
+        "VV": 100.0,
+    }
+    values = [
+        cover_percent[cover]
+        for cover, _ in _cloud_layers(report)
+        if cover in cover_percent
+    ]
+    if _finite_number(report.get("vertVis")) is not None:
+        values.append(100.0)
+    return max(values) if values else None
+
+
+def _cloud_ceiling_height_gpm(report: Mapping[str, Any]) -> float | None:
+    """Return the lowest BKN/OVC/VV ceiling as geopotential metres MSL."""
+    station_elevation = _finite_number(report.get("elev"))
+    if station_elevation is None or not -500.0 <= station_elevation <= 10000.0:
+        return None
+    bases_feet = [
+        base
+        for cover, base in _cloud_layers(report)
+        if cover in {"BKN", "OVC", "OVX", "VV"}
+        and base is not None
+        and 0.0 <= base <= 60000.0
+    ]
+    vertical_visibility = _finite_number(report.get("vertVis"))
+    if vertical_visibility is not None and 0.0 <= vertical_visibility <= 60000.0:
+        bases_feet.append(vertical_visibility)
+    if not bases_feet:
+        return None
+    geometric_height_m = station_elevation + min(bases_feet) * _FEET_TO_METERS
+    if not 0.0 <= geometric_height_m <= 20000.0:
+        return None
+    return (
+        _GEOPOTENTIAL_EARTH_RADIUS_M
+        * geometric_height_m
+        / (_GEOPOTENTIAL_EARTH_RADIUS_M + geometric_height_m)
+    )
+
+
 def _physical_values(
     report: Mapping[str, Any],
     maximum_assimilated_visibility_miles: float = (
@@ -580,11 +723,22 @@ def _physical_values(
     sea_level_pressure = _finite_number(report.get("slp"))
     if sea_level_pressure is not None and 800.0 <= sea_level_pressure <= 1100.0:
         values["MSLMA"] = sea_level_pressure * 100.0
+    station_pressure = _station_pressure_from_altimeter(
+        report.get("altim"), report.get("elev")
+    )
+    if station_pressure is not None:
+        values["PRES"] = station_pressure
+    total_cloud_cover = _total_cloud_cover_percent(report)
+    if total_cloud_cover is not None:
+        values["TCDC"] = total_cloud_cover
     visibility = _visibility_meters(
         report.get("visib"), maximum_assimilated_visibility_miles
     )
     if visibility is not None:
         values["VIS"] = visibility
+    cloud_ceiling = _cloud_ceiling_height_gpm(report)
+    if cloud_ceiling is not None:
+        values["HGTCC"] = cloud_ceiling
     return values
 
 
@@ -640,6 +794,13 @@ def prepare_metar_observations(
         raise ValueError(
             "METAR maximum_assimilated_visibility_miles must be finite and positive."
         )
+    maximum_elevation_difference = float(
+        config.options.get("maximum_station_model_elevation_difference_m", 1500.0)
+    )
+    if not np.isfinite(maximum_elevation_difference) or maximum_elevation_difference <= 0.0:
+        raise ValueError(
+            "METAR maximum_station_model_elevation_difference_m must be positive."
+        )
 
     hrrr_latitudes, hrrr_longitudes = load_hrrr_grid(hrrr_grid_path)
     station_latitudes = np.asarray(
@@ -685,6 +846,48 @@ def prepare_metar_observations(
         _physical_values(report, maximum_assimilated_visibility_miles)
         for report in selected_reports
     ]
+    pressure_details: dict[int, dict[str, float]] = {}
+    if "PRES" in variables:
+        model_orography = load_hrrr_orography(hrrr_grid_path)
+        if model_orography.shape != hrrr_latitudes.shape:
+            raise ValueError(
+                "HRRR orography and latitude/longitude grids must have matching shapes."
+            )
+        model_elevations = sample_grid_bilinear(
+            model_orography, fractional_coordinates
+        )
+        for index, (report, report_values) in enumerate(
+            zip(selected_reports, physical_by_report)
+        ):
+            station_pressure = report_values.get("PRES")
+            station_elevation = _finite_number(report.get("elev"))
+            temperature = report_values.get("T2M")
+            if (
+                station_pressure is None
+                or station_elevation is None
+                or temperature is None
+                or abs(model_elevations[index] - station_elevation)
+                > maximum_elevation_difference
+            ):
+                report_values.pop("PRES", None)
+                continue
+            adjusted_pressure = adjust_station_pressure_to_model_surface(
+                station_pressure,
+                station_elevation,
+                float(model_elevations[index]),
+                temperature,
+                report_values.get("D2M"),
+            )
+            if not np.isfinite(adjusted_pressure) or not 45000.0 <= adjusted_pressure <= 110000.0:
+                report_values.pop("PRES", None)
+                continue
+            report_values["PRES"] = adjusted_pressure
+            pressure_details[index] = {
+                "station_elevation_m": station_elevation,
+                "model_elevation_m": float(model_elevations[index]),
+                "station_pressure_pa": station_pressure,
+                "model_surface_pressure_pa": adjusted_pressure,
+            }
     wind_indices = [
         index
         for index, report_values in enumerate(physical_by_report)
@@ -706,6 +909,7 @@ def prepare_metar_observations(
     observation_times_by_channel: dict[str, list[str]] = {}
     receipt_times_by_channel: dict[str, list[str]] = {}
     grid_coordinates_by_channel: dict[str, list[list[float]]] = {}
+    pressure_details_by_channel: dict[str, list[dict[str, float]]] = {}
 
     with xr.open_dataset(normalization_path) as normalization_dataset:
         for variable in variables:
@@ -727,7 +931,7 @@ def prepare_metar_observations(
             )
             model_space = (
                 log_transform_array(physical).astype(np.float32)
-                if variable == "VIS"
+                if variable in {"VIS", "HGTCC"}
                 else physical
             )
             locations[channel] = np.column_stack(
@@ -764,6 +968,10 @@ def prepare_metar_observations(
                 ]
                 for index in report_indices
             ]
+            if variable == "PRES":
+                pressure_details_by_channel[key] = [
+                    pressure_details[index] for index in report_indices
+                ]
 
     if not locations:
         raise ValueError("Selected METAR reports contain none of the configured variables.")
@@ -787,14 +995,35 @@ def prepare_metar_observations(
             "observation_times_by_channel": observation_times_by_channel,
             "receipt_times_by_channel": receipt_times_by_channel,
             "fractional_grid_coordinates_by_channel": grid_coordinates_by_channel,
+            "surface_pressure_details_by_channel": pressure_details_by_channel,
             "normalization_file": str(normalization_path),
-            "transforms": {"VIS": "log1p"} if "VIS" in variables else {},
+            "transforms": {
+                variable: "log1p"
+                for variable in variables
+                if variable in {"VIS", "HGTCC"}
+            },
             "visibility_processing": (
                 "AWC visib/IEM vsby statute miles strictly below the configured "
                 "reporting ceiling converted to metres, then log1p"
             ),
             "maximum_assimilated_visibility_miles": (
                 maximum_assimilated_visibility_miles
+            ),
+            "surface_pressure_processing": (
+                "AWC altim hPa or IEM alti inches Hg converted to altimeter hPa, "
+                "reversed through the standard-atmosphere elevation reduction to "
+                "station pressure, then hydrostatically translated with observed "
+                "virtual temperature to bilinearly sampled HRRR model terrain"
+            ),
+            "maximum_station_model_elevation_difference_m": maximum_elevation_difference,
+            "cloud_cover_processing": (
+                "greatest SKC/FEW/SCT/BKN/OVC/VV layer mapped to midpoint percent; "
+                "automated or threshold-based clear/no-cloud-detected codes omitted "
+                "as right-censored"
+            ),
+            "cloud_ceiling_processing": (
+                "lowest BKN/OVC/OVX/VV base in feet AGL plus station elevation, "
+                "converted from geometric MSL height to geopotential metres and log1p"
             ),
             "time_selection": (
                 "nearest_to_analysis_per_station_with_estimated_receipt_at_observation_time"
