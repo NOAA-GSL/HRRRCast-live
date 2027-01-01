@@ -19,7 +19,9 @@ from ..config import ObservationSourceConfig
 from ..grids import (
     lat_lon_to_hrrr_fractional_coordinates,
     load_hrrr_grid,
+    load_hrrr_orography,
     rotate_earth_winds_to_hrrr_grid,
+    sample_grid_bilinear,
 )
 from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc
 from ._madis_archive import (
@@ -34,6 +36,7 @@ from ._point_common import (
     normalized_point_arrays,
     save_point_observations,
 )
+from ._surface_pressure import adjust_station_pressure_to_model_surface
 
 LOGGER = logging.getLogger(__name__)
 _DEFAULT_ENDPOINT = "https://madis-data.ncep.noaa.gov"
@@ -41,13 +44,15 @@ _DEFAULT_ARCHIVE_ROOT = "/madisPublic1/data/archive"
 _DEFAULT_DATASET_PATH = "point/maritime/netcdf"
 _DEFAULT_PROVIDER = "NOAA MADIS public maritime archive"
 _SUPPORTED_VARIABLES = frozenset(
-    {"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"}
+    {"PRES", "T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "TCDC", "VIS"}
 )
 _REJECTED_QC = frozenset({"X", "Q", "B", "k"})
 _SOURCE_FIELDS = {
+    "PRES": ("stationPress", "stationPressDD"),
     "T2M": ("temperature", "temperatureDD"),
     "D2M": ("dewpoint", "dewpointDD"),
     "MSLMA": ("seaLevelPress", "seaLevelPressDD"),
+    "TCDC": ("totalCloudCover", "totalCloudCoverDD"),
     "VIS": ("visibility", "visibilityDD"),
 }
 
@@ -167,6 +172,13 @@ def prepare_madis_maritime_observations(
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level):
         raise ValueError("MADIS maritime surface_level must be finite.")
+    maximum_elevation_difference = float(
+        config.options.get("maximum_station_model_elevation_difference_m", 1500.0)
+    )
+    if not np.isfinite(maximum_elevation_difference) or maximum_elevation_difference <= 0.0:
+        raise ValueError(
+            "MADIS maritime maximum_station_model_elevation_difference_m must be positive."
+        )
 
     analysis = as_utc(analysis_time)
     start = analysis - timedelta(
@@ -197,6 +209,11 @@ def prepare_madis_maritime_observations(
             received = np.asarray(dataset.timeReceived.values, dtype=float)
             latitudes = np.asarray(dataset.latitude.values, dtype=float)
             longitudes = np.asarray(dataset.longitude.values, dtype=float)
+            elevations = (
+                np.asarray(dataset.elevation.values, dtype=float)
+                if "elevation" in dataset
+                else np.full(times.shape, np.nan)
+            )
             platform = (
                 np.asarray(dataset.dataPlatformType.values)
                 if "dataPlatformType" in dataset
@@ -244,6 +261,10 @@ def prepare_madis_maritime_observations(
                         report_values[variable] = value
                     elif variable == "MSLMA" and 80000 <= value <= 110000:
                         report_values[variable] = value
+                    elif variable == "PRES" and 80000 <= value <= 110000:
+                        report_values[variable] = value
+                    elif variable == "TCDC" and 0.0 <= value <= 10.0:
+                        report_values[variable] = value * 10.0
                     elif variable == "VIS" and value >= 0.0:
                         report_values[variable] = value
                 wind_is_valid = (
@@ -267,6 +288,11 @@ def prepare_madis_maritime_observations(
                     "received": receipt,
                     "latitude": float(latitudes[index]),
                     "longitude": float(longitudes[index]),
+                    "elevation_m": (
+                        float(elevations[index])
+                        if np.isfinite(elevations[index])
+                        else None
+                    ),
                     "platform": int(platform[index]),
                     "values": report_values,
                 }
@@ -301,6 +327,43 @@ def prepare_madis_maritime_observations(
     coordinates = coordinates[on_grid]
     if not reports:
         raise ValueError("No MADIS maritime reports are inside the HRRR domain.")
+
+    if "PRES" in variables:
+        model_orography = load_hrrr_orography(hrrr_grid_path)
+        if model_orography.shape != grid_latitudes.shape:
+            raise ValueError(
+                "HRRR orography and latitude/longitude grids must have matching shapes."
+            )
+        model_elevations = sample_grid_bilinear(model_orography, coordinates)
+        for index, report in enumerate(reports):
+            if "PRES" not in report["values"]:
+                continue
+            station_elevation = report["elevation_m"]
+            temperature = report["values"].get("T2M")
+            if (
+                station_elevation is None
+                or temperature is None
+                or not -500.0 <= station_elevation <= 10000.0
+                or abs(model_elevations[index] - station_elevation)
+                > maximum_elevation_difference
+            ):
+                del report["values"]["PRES"]
+                continue
+            station_pressure = float(report["values"]["PRES"])
+            adjusted_pressure = adjust_station_pressure_to_model_surface(
+                station_pressure,
+                station_elevation,
+                float(model_elevations[index]),
+                float(temperature),
+                report["values"].get("D2M"),
+            )
+            if not np.isfinite(adjusted_pressure) or not 45000.0 <= adjusted_pressure <= 110000.0:
+                del report["values"]["PRES"]
+                continue
+            report["station_pressure_pa"] = station_pressure
+            report["model_surface_pressure_pa"] = adjusted_pressure
+            report["model_elevation_m"] = float(model_elevations[index])
+            report["values"]["PRES"] = adjusted_pressure
 
     wind_reports = [
         report
@@ -384,6 +447,38 @@ def prepare_madis_maritime_observations(
             ),
             "madis_qc_rejected_descriptors": sorted(_REJECTED_QC),
             "transforms": {"VIS": "log1p"} if "VIS" in variables else {},
+            "cloud_cover_processing": (
+                {
+                    "source_variable": "totalCloudCover",
+                    "source_units": "tenths",
+                    "model_units": "percent",
+                    "conversion": "multiply_by_10",
+                    "summary_qc": "not_provided_by_MADIS_maritime",
+                }
+                if "TCDC" in variables
+                else None
+            ),
+            "surface_pressure_adjustment": (
+                {
+                    "method": "hypsometric_constant_station_virtual_temperature",
+                    "station_elevation_source": "MADIS elevation",
+                    "model_elevation_source": "bilinearly_sampled_HRRR_OROG",
+                    "maximum_station_model_elevation_difference_m": maximum_elevation_difference,
+                    "records": [
+                        {
+                            "station": report["station"],
+                            "station_elevation_m": report["elevation_m"],
+                            "model_elevation_m": report["model_elevation_m"],
+                            "station_pressure_pa": report["station_pressure_pa"],
+                            "model_surface_pressure_pa": report["model_surface_pressure_pa"],
+                        }
+                        for report in reports
+                        if "model_surface_pressure_pa" in report
+                    ],
+                }
+                if "PRES" in variables
+                else None
+            ),
             "visibility_processing": (
                 "MADIS maritime visibility in metres with non-negative values "
                 "passing summary QC, then log1p"

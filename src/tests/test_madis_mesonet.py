@@ -22,6 +22,9 @@ from observations.sources.madis_mesonet import (
     find_local_madis_mesonet,
     prepare_madis_mesonet_observations,
 )
+from observations.sources._surface_pressure import (
+    adjust_station_pressure_to_model_surface,
+)
 
 
 UTC = timezone.utc
@@ -80,9 +83,38 @@ def _write_mesonet(path: Path) -> None:
             "windDirDD": ("recNum", np.asarray([b"V", b"V", b"V", b"Z", b"V"], dtype="S1")),
             "seaLevelPressure": ("recNum", np.asarray([99900.0, 100000.0, 100100.0, np.nan, 100200.0], np.float32)),
             "seaLevelPressureDD": ("recNum", np.asarray([b"V", b"V", b"V", b"Z", b"V"], dtype="S1")),
+            "stationPressure": ("recNum", np.asarray([95000.0, 95100.0, 96000.0, 97000.0, 98000.0], np.float32)),
+            "stationPressureDD": ("recNum", np.asarray([b"V", b"V", b"V", b"X", b"V"], dtype="S1")),
             "visibility": ("recNum", np.asarray([1500.0, 1600.0, 1000.0, 2009.0, 100.0], np.float32)),
             "visibilityDD": ("recNum", np.asarray([b"C", b"C", b"C", b"C", b"X"], dtype="S1")),
             "totalColumnPWV": ("recNum", np.asarray([2.1, 2.3, 3.0, np.nan, 1.8], np.float32)),
+            "numSkyCoverObs": ("recNum", np.asarray([2, 1, 1, 1, 1], np.int32)),
+            "skyCvr": (
+                ("recNum", "maxSkyCover"),
+                np.asarray(
+                    [
+                        [b"BKN", b"FEW"],
+                        [b"OVC", b""],
+                        [b"OVC", b""],
+                        [b"FEW", b""],
+                        [b"BKN", b""],
+                    ],
+                    dtype="S3",
+                ),
+            ),
+            "skyCovLayerBase": (
+                ("recNum", "maxSkyCover"),
+                np.asarray(
+                    [
+                        [1000.0, 500.0],
+                        [900.0, np.nan],
+                        [500.0, np.nan],
+                        [700.0, np.nan],
+                        [600.0, np.nan],
+                    ],
+                    np.float32,
+                ),
+            ),
         },
         attrs={"license": "MADIS test restriction notice"},
     )
@@ -105,6 +137,8 @@ def _write_normalization(path: Path) -> None:
             "VGRD10M": ("stat", np.asarray([0.0, 2.0], np.float32)),
             "MSLMA": ("stat", np.asarray([100000.0, 1000.0], np.float32)),
             "VIS": ("stat", np.asarray([9.0, 1.0], np.float32)),
+            "PRES": ("stat", np.asarray([100000.0, 1000.0], np.float32)),
+            "HGTCC": ("stat", np.asarray([7.0, 2.0], np.float32)),
         }
     ).to_netcdf(path, engine="scipy")
 
@@ -259,6 +293,107 @@ class MadisMesonetTest(unittest.TestCase):
                     directory / "output.npz",
                     _config(visibility_censored_value_tolerance_meters=-1.0),
                 )
+
+    def test_prepare_adjusts_station_pressure_to_model_terrain(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_name:
+            directory = Path(directory_name)
+            raw_path = directory / "mesonet.nc"
+            normalization_path = directory / "normalization.nc"
+            _write_mesonet(raw_path)
+            _write_normalization(normalization_path)
+            asset = MadisMesonetAsset(
+                (raw_path,),
+                (raw_path.as_uri(),),
+                datetime.now(UTC),
+            )
+            coordinates = np.asarray(
+                [[0.25, 0.25], [0.5, 0.5], [0.75, 0.75]], dtype=np.float64
+            )
+            with (
+                patch(
+                    "observations.sources.madis_mesonet.load_hrrr_grid",
+                    return_value=(np.zeros((2, 2)), np.zeros((2, 2))),
+                ),
+                patch(
+                    "observations.sources.madis_mesonet.load_hrrr_orography",
+                    return_value=np.full((2, 2), 100.0),
+                ),
+                patch(
+                    "observations.sources.madis_mesonet.lat_lon_to_hrrr_fractional_coordinates",
+                    return_value=(coordinates, np.ones(3, dtype=bool)),
+                ),
+            ):
+                result = prepare_madis_mesonet_observations(
+                    asset,
+                    ANALYSIS_TIME,
+                    directory / "grid.npz",
+                    normalization_path,
+                    directory / "prepared.npz",
+                    _config(variables=["PRES"]),
+                )
+
+            expected = adjust_station_pressure_to_model_surface(
+                95000.0, 300.0, 100.0, 289.0, 279.0
+            )
+            self.assertEqual(result.channels, (120,))
+            np.testing.assert_allclose(
+                result.values[120], [[(expected - 100000.0) / 1000.0]], rtol=1e-6
+            )
+            record = result.metadata.attributes["records_by_channel"]["120"][0]
+            self.assertEqual(record["station_elevation_m"], 300.0)
+            self.assertEqual(record["model_elevation_m"], 100.0)
+            self.assertEqual(record["station_pressure_pa"], 95000.0)
+            self.assertAlmostEqual(record["model_surface_pressure_pa"], expected)
+
+    def test_prepare_derives_cloud_ceiling_height(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_name:
+            directory = Path(directory_name)
+            raw_path = directory / "mesonet.nc"
+            normalization_path = directory / "normalization.nc"
+            _write_mesonet(raw_path)
+            _write_normalization(normalization_path)
+            asset = MadisMesonetAsset(
+                (raw_path,),
+                (raw_path.as_uri(),),
+                datetime.now(UTC),
+            )
+            coordinates = np.asarray(
+                [[10.0, 20.0], [11.0, 21.0], [12.0, 22.0]], dtype=np.float64
+            )
+            with (
+                patch(
+                    "observations.sources.madis_mesonet.load_hrrr_grid",
+                    return_value=(np.zeros((2, 2)), np.zeros((2, 2))),
+                ),
+                patch(
+                    "observations.sources.madis_mesonet.lat_lon_to_hrrr_fractional_coordinates",
+                    return_value=(coordinates, np.ones(3, dtype=bool)),
+                ),
+            ):
+                result = prepare_madis_mesonet_observations(
+                    asset,
+                    ANALYSIS_TIME,
+                    directory / "grid.npz",
+                    normalization_path,
+                    directory / "prepared.npz",
+                    _config(variables=["HGTCC"]),
+                )
+
+            geometric_height = 1300.0
+            earth_radius = 6_356_766.0
+            geopotential_height = (
+                earth_radius * geometric_height / (earth_radius + geometric_height)
+            )
+            self.assertEqual(result.channels, (135,))
+            np.testing.assert_allclose(
+                result.values[135],
+                [[(np.log1p(geopotential_height) - 7.0) / 2.0]],
+                rtol=1e-6,
+                atol=1e-7,
+            )
+            self.assertEqual(result.metadata.attributes["transforms"], {"HGTCC": "log1p"})
+            processing = result.metadata.attributes["cloud_ceiling_processing"]
+            self.assertEqual(processing["ceiling_cover_codes"], ["BKN", "OVC", "VV"])
 
     def test_column_pwv_cannot_be_configured_as_spfh(self) -> None:
         config = _config(

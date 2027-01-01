@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+import re
 from typing import Any
 
 import numpy as np
@@ -70,6 +71,103 @@ def load_hrrr_grid(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
     if not np.all(np.isfinite(latitudes)) or not np.all(np.isfinite(longitudes)):
         raise ValueError("HRRR latitude/longitude grids must be finite.")
     return latitudes, longitudes
+
+
+def load_hrrr_orography(path: str | Path) -> np.ndarray:
+    """Load model-surface geopotential height in metres from HRRR input data."""
+    path = Path(path)
+    if path.suffix.lower() == ".npz":
+        with np.load(path, allow_pickle=False) as archive:
+            key = next(
+                (name for name in ("OROG_raw", "orog", "OROG") if name in archive),
+                None,
+            )
+            if key is None:
+                raise ValueError(
+                    "HRRR grid NPZ must contain 'OROG_raw', 'orog', or 'OROG' "
+                    "for station-pressure elevation adjustment."
+                )
+            orography = np.asarray(archive[key], dtype=np.float32)
+    else:
+        try:
+            import pygrib
+        except ImportError as exc:
+            raise ImportError(
+                "Loading HRRR orography requires the 'pygrib' package."
+            ) from exc
+        candidate_paths = [path]
+        combined_match = re.fullmatch(
+            r"hrrrcast_(\d{8}_\d{2})_f\d+\.grib2", path.name
+        )
+        if combined_match:
+            candidate_paths.append(
+                path.with_name(f"hrrr_{combined_match.group(1)}_surface.grib2")
+            )
+        elif path.name.endswith("_pressure.grib2"):
+            candidate_paths.append(
+                path.with_name(path.name.replace("_pressure.grib2", "_surface.grib2"))
+            )
+
+        orography = None
+        for candidate in candidate_paths:
+            if not candidate.is_file():
+                continue
+            messages = pygrib.open(str(candidate))
+            try:
+                try:
+                    matches = messages.select(shortName="orog")
+                except ValueError:
+                    matches = []
+                if matches:
+                    orography = np.asarray(matches[0].values, dtype=np.float32)
+                    break
+            finally:
+                messages.close()
+        if orography is None:
+            raise ValueError(
+                f"HRRR GRIB file {path} and its matching surface file contain "
+                "no orography field."
+            )
+
+    if orography.ndim != 2:
+        raise ValueError("HRRR orography must be a rank-2 grid.")
+    if not np.all(np.isfinite(orography)):
+        raise ValueError("HRRR orography must contain only finite values.")
+    return orography
+
+
+def sample_grid_bilinear(
+    field: np.ndarray,
+    fractional_coordinates: np.ndarray,
+) -> np.ndarray:
+    """Bilinearly sample a rank-2 field at fractional ``(y, x)`` coordinates."""
+    field = np.asarray(field, dtype=np.float64)
+    coordinates = np.asarray(fractional_coordinates, dtype=np.float64)
+    if field.ndim != 2:
+        raise ValueError("Bilinear source field must be rank 2.")
+    if coordinates.ndim != 2 or coordinates.shape[1] < 2:
+        raise ValueError("Fractional coordinates must have shape (points, >=2).")
+    y = coordinates[:, 0]
+    x = coordinates[:, 1]
+    if np.any(~np.isfinite(y)) or np.any(~np.isfinite(x)):
+        raise ValueError("Fractional coordinates must be finite.")
+    if np.any((y < 0.0) | (y > field.shape[0] - 1)) or np.any(
+        (x < 0.0) | (x > field.shape[1] - 1)
+    ):
+        raise ValueError("Fractional coordinates lie outside the source grid.")
+
+    y0 = np.floor(y).astype(np.intp)
+    x0 = np.floor(x).astype(np.intp)
+    y1 = np.minimum(y0 + 1, field.shape[0] - 1)
+    x1 = np.minimum(x0 + 1, field.shape[1] - 1)
+    wy = y - y0
+    wx = x - x0
+    return (
+        field[y0, x0] * (1.0 - wy) * (1.0 - wx)
+        + field[y0, x1] * (1.0 - wy) * wx
+        + field[y1, x0] * wy * (1.0 - wx)
+        + field[y1, x1] * wy * wx
+    )
 
 
 @lru_cache(maxsize=16)

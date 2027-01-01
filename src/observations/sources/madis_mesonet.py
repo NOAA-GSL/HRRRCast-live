@@ -28,7 +28,9 @@ from ..config import ObservationSourceConfig
 from ..grids import (
     lat_lon_to_hrrr_fractional_coordinates,
     load_hrrr_grid,
+    load_hrrr_orography,
     rotate_earth_winds_to_hrrr_grid,
+    sample_grid_bilinear,
 )
 from ..schema import (
     ObservationKind,
@@ -44,6 +46,7 @@ from ._madis_archive import (
 )
 from ._normalization import surface_normalization_stats
 from ._point_common import nearest_time_key
+from ._surface_pressure import adjust_station_pressure_to_model_surface
 
 
 LOGGER = logging.getLogger(__name__)
@@ -60,10 +63,11 @@ _DEFAULT_VISIBILITY_CENSORED_VALUES_METERS = (
 )
 _DEFAULT_VISIBILITY_CENSORED_VALUE_TOLERANCE_METERS = 10.0
 _SUPPORTED_VARIABLES = frozenset(
-    {"T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "VIS"}
+    {"PRES", "T2M", "D2M", "UGRD10M", "VGRD10M", "MSLMA", "HGTCC", "VIS"}
 )
 _REJECTED_QC = frozenset({"X", "Q", "B", "k"})
 _SOURCE_FIELDS = {
+    "PRES": ("stationPressure", "stationPressureDD"),
     "T2M": ("temperature", "temperatureDD"),
     "D2M": ("dewpoint", "dewpointDD"),
     "MSLMA": ("seaLevelPressure", "seaLevelPressureDD"),
@@ -78,6 +82,7 @@ _RESTRICTION_DESCRIPTIONS = {
     5: "all data restricted - n",
     6: "all data restricted - a",
 }
+_GEOPOTENTIAL_EARTH_RADIUS_M = 6_356_766.0
 
 
 class MadisMesonetAvailabilityError(RuntimeError):
@@ -231,6 +236,40 @@ def _record_identity(provider: str, provider_id: str, station_id: str, index: in
     return f"{provider.strip()}:{identifier}" if provider.strip() else identifier
 
 
+def _cloud_ceiling_height_gpm(
+    sky_cover: np.ndarray,
+    layer_base_agl_m: np.ndarray,
+    number_of_layers: float,
+    station_elevation_m: float,
+) -> float | None:
+    """Return the lowest BKN/OVC/VV layer as geopotential metres MSL."""
+    if not np.isfinite(station_elevation_m) or not -500.0 <= station_elevation_m <= 10000.0:
+        return None
+    covers = np.asarray(sky_cover).astype(str)
+    bases = np.asarray(layer_base_agl_m, dtype=np.float64)
+    if covers.ndim != 1 or bases.shape != covers.shape:
+        raise ValueError("MADIS mesonet sky-cover codes and layer bases must align.")
+    layer_count = covers.size
+    if np.isfinite(number_of_layers):
+        layer_count = min(layer_count, max(0, int(number_of_layers)))
+    ceiling_heights = [
+        float(station_elevation_m + bases[index])
+        for index in range(layer_count)
+        if covers[index].strip().upper() in {"BKN", "OVC", "VV"}
+        and np.isfinite(bases[index])
+        and 0.0 <= bases[index] <= 20000.0
+        and 0.0 <= station_elevation_m + bases[index] <= 20000.0
+    ]
+    if not ceiling_heights:
+        return None
+    geometric_height = min(ceiling_heights)
+    return float(
+        _GEOPOTENTIAL_EARTH_RADIUS_M
+        * geometric_height
+        / (_GEOPOTENTIAL_EARTH_RADIUS_M + geometric_height)
+    )
+
+
 def _configured_visibility_censoring(
     config: ObservationSourceConfig,
 ) -> tuple[tuple[float, ...], float]:
@@ -332,6 +371,24 @@ def _read_reports(
                 station_types = _strings(dataset, "stationType", size)
                 restrictions = _numbers(dataset, "restrictedDataLevel", size)
                 pwv = _numbers(dataset, "totalColumnPWV", size)
+                number_of_sky_layers = _numbers(dataset, "numSkyCoverObs", size)
+                maximum_sky_layers = int(dataset.sizes.get("maxSkyCover", 0))
+                if "skyCvr" in dataset and "skyCovLayerBase" in dataset:
+                    sky_cover = np.asarray(dataset["skyCvr"].values)
+                    if sky_cover.dtype.kind == "S":
+                        sky_cover = np.char.decode(sky_cover, "ascii", errors="ignore")
+                    sky_cover = np.char.strip(sky_cover.astype(str))
+                    sky_layer_bases = np.asarray(
+                        dataset["skyCovLayerBase"].values, dtype=np.float64
+                    )
+                    expected_sky_shape = (size, maximum_sky_layers)
+                    if sky_cover.shape != expected_sky_shape or sky_layer_bases.shape != expected_sky_shape:
+                        raise ValueError(
+                            "MADIS mesonet skyCvr and skyCovLayerBase dimensions are invalid."
+                        )
+                else:
+                    sky_cover = np.full((size, 0), "", dtype=str)
+                    sky_layer_bases = np.empty((size, 0), dtype=np.float64)
 
                 source_values = {
                     name: _numbers(dataset, source_name, size)
@@ -400,6 +457,23 @@ def _read_reports(
                     ):
                         values["MSLMA"] = float(pressure)
                         qc["MSLMA"] = source_qc["MSLMA"][index]
+                    station_pressure = source_values["PRES"][index]
+                    if (
+                        np.isfinite(station_pressure)
+                        and 45000.0 <= station_pressure <= 110000.0
+                        and _qc_passes(source_qc["PRES"][index])
+                    ):
+                        values["PRES"] = float(station_pressure)
+                        qc["PRES"] = source_qc["PRES"][index]
+                    ceiling_height = _cloud_ceiling_height_gpm(
+                        sky_cover[index],
+                        sky_layer_bases[index],
+                        number_of_sky_layers[index],
+                        elevation[index],
+                    )
+                    if ceiling_height is not None:
+                        values["HGTCC"] = ceiling_height
+                        qc["HGTCC"] = "not_provided"
 
                     provider = providers[index].replace("\x00", "").strip()
                     visibility = source_values["VIS"][index]
@@ -518,6 +592,13 @@ def prepare_madis_mesonet_observations(
     surface_level = float(config.options.get("surface_level", 20.0))
     if not np.isfinite(surface_level) or surface_level < 0.0:
         raise ValueError("MADIS mesonet surface_level must be finite and non-negative.")
+    maximum_elevation_difference = float(
+        config.options.get("maximum_station_model_elevation_difference_m", 1500.0)
+    )
+    if not np.isfinite(maximum_elevation_difference) or maximum_elevation_difference <= 0.0:
+        raise ValueError(
+            "MADIS mesonet maximum_station_model_elevation_difference_m must be positive."
+        )
 
     reports, file_provenance = _read_reports(asset.paths, analysis_time, config)
     if not reports:
@@ -535,6 +616,45 @@ def prepare_madis_mesonet_observations(
     coordinates = coordinates[on_grid]
     if not reports:
         raise ValueError("No selected MADIS mesonet stations are inside the HRRR domain.")
+
+    if "PRES" in variables:
+        model_orography = load_hrrr_orography(hrrr_grid_path)
+        if model_orography.shape != target_latitudes.shape:
+            raise ValueError(
+                "HRRR orography and latitude/longitude grids must have matching shapes."
+            )
+        model_elevations = sample_grid_bilinear(model_orography, coordinates)
+        for index, report in enumerate(reports):
+            if "PRES" not in report["values"]:
+                continue
+            station_elevation = report["elevation_m"]
+            temperature = report["values"].get("T2M")
+            if (
+                station_elevation is None
+                or temperature is None
+                or not -500.0 <= station_elevation <= 10000.0
+                or abs(model_elevations[index] - station_elevation)
+                > maximum_elevation_difference
+            ):
+                del report["values"]["PRES"]
+                report["qc"].pop("PRES", None)
+                continue
+            station_pressure = float(report["values"]["PRES"])
+            adjusted_pressure = adjust_station_pressure_to_model_surface(
+                station_pressure,
+                station_elevation,
+                float(model_elevations[index]),
+                float(temperature),
+                report["values"].get("D2M"),
+            )
+            if not np.isfinite(adjusted_pressure) or not 45000.0 <= adjusted_pressure <= 110000.0:
+                del report["values"]["PRES"]
+                report["qc"].pop("PRES", None)
+                continue
+            report["station_pressure_pa"] = station_pressure
+            report["model_surface_pressure_pa"] = adjusted_pressure
+            report["model_elevation_m"] = float(model_elevations[index])
+            report["values"]["PRES"] = adjusted_pressure
 
     wind_indices = [
         index
@@ -573,7 +693,7 @@ def prepare_madis_mesonet_observations(
             )
             model_space = (
                 log_transform_array(physical).astype(np.float32)
-                if variable == "VIS"
+                if variable in {"VIS", "HGTCC"}
                 else physical
             )
             locations[channel] = np.column_stack(
@@ -608,6 +728,16 @@ def prepare_madis_mesonet_observations(
                         reports[index]["restricted_data_level"], "unknown/not supplied"
                     ),
                     "qc_descriptor": reports[index]["qc"][variable],
+                    **(
+                        {
+                            "station_elevation_m": reports[index]["elevation_m"],
+                            "model_elevation_m": reports[index]["model_elevation_m"],
+                            "station_pressure_pa": reports[index]["station_pressure_pa"],
+                            "model_surface_pressure_pa": reports[index]["model_surface_pressure_pa"],
+                        }
+                        if variable == "PRES"
+                        else {}
+                    ),
                 }
                 for index in indices
             ]
@@ -657,7 +787,34 @@ def prepare_madis_mesonet_observations(
                 str(key): value for key, value in _RESTRICTION_DESCRIPTIONS.items()
             },
             "madis_qc_rejected_descriptors": sorted(_REJECTED_QC),
-            "transforms": {"VIS": "log1p"} if "VIS" in variables else {},
+            "transforms": {
+                variable: "log1p"
+                for variable in variables
+                if variable in {"VIS", "HGTCC"}
+            },
+            "cloud_ceiling_processing": (
+                {
+                    "source_cover_variable": "skyCvr",
+                    "source_base_variable": "skyCovLayerBase",
+                    "ceiling_cover_codes": ["BKN", "OVC", "VV"],
+                    "source_base_reference": "metres_AGL",
+                    "model_height_reference": "geopotential_metres_MSL",
+                    "conversion": "lowest_ceiling_layer_base_plus_station_elevation_then_geopotential_height",
+                    "summary_qc": "not_provided_by_MADIS_mesonet",
+                }
+                if "HGTCC" in variables
+                else None
+            ),
+            "surface_pressure_adjustment": (
+                {
+                    "method": "hypsometric_constant_station_virtual_temperature",
+                    "station_elevation_source": "MADIS elevation",
+                    "model_elevation_source": "bilinearly_sampled_HRRR_OROG",
+                    "maximum_station_model_elevation_difference_m": maximum_elevation_difference,
+                }
+                if "PRES" in variables
+                else None
+            ),
             "visibility_processing": (
                 "MADIS visibility in metres excluding configured censored "
                 "values within an absolute tolerance, then log1p"

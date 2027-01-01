@@ -268,6 +268,22 @@ are treated as right-censored and omitted rather than assimilated as exact
 measurements. Retained values receive the model's `log(1 + VIS)` transform before
 normalization.
 
+Station pressure is read from `stationPressure` and mapped to `PRES` after a
+hypsometric translation from MADIS station elevation to bilinearly sampled HRRR
+orography. Station virtual temperature is held constant across the elevation
+difference; valid dewpoint supplies the moisture correction and dry temperature
+is used otherwise. Reports without valid temperature/elevation, or whose station
+and model elevations differ by more than
+`maximum_station_model_elevation_difference_m`, are excluded from `PRES`.
+
+Cloud ceiling height is derived from the lowest `BKN`, `OVC`, or vertical-
+visibility (`VV`) entry in `skyCvr`. Its `skyCovLayerBase` height is interpreted
+as metres AGL, added to station elevation, converted from geometric height to
+geopotential metres MSL, and mapped to `HGTCC` after the model's `log1p`
+transform. MADIS integrated mesonet supplies no summary-QC descriptor for these
+layer fields, so preparation applies code, range, and consistency checks and
+records that limitation in provenance.
+
 `options.visibility_censored_values_meters` lists known ceiling values independent
 of provider. `options.visibility_censored_value_tolerance_meters` supplies the
 absolute matching tolerance used to accommodate unit conversion and storage
@@ -355,9 +371,16 @@ The default-enabled `madis_maritime` source reads the public hourly path
 `point/maritime/netcdf/YYYYMMDD_HH00.gz` from the finalized archive or rolling
 real-time tree. It includes fixed and moored
 platforms as well as moving, drifting, and ship reports, supplementing direct
-NDBC coverage. Temperature, dewpoint, mean-sea-level pressure, and wind are
-mapped to the existing surface channels; meteorological wind-from direction is
-converted to U/V.
+NDBC coverage. Temperature, dewpoint, station pressure, mean-sea-level pressure,
+and wind are mapped to the existing surface channels; meteorological wind-from
+direction is converted to U/V. Maritime `stationPress` receives the same
+station-to-HRRR-terrain hypsometric adjustment and elevation-difference filtering
+as integrated mesonet `PRES`.
+
+Native `totalCloudCover` is mapped to `TCDC` by converting tenths to percent.
+The maritime product does not provide a summary-QC descriptor for total cloud
+cover, so only finite values from zero through ten are accepted and the missing
+summary QC is recorded in provenance.
 
 Reports must be observed inside the assimilation window and have
 `timeReceived` no later than the end of that window. MADIS descriptor values `X`,
