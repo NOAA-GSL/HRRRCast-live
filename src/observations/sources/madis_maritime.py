@@ -23,13 +23,14 @@ from ..grids import (
     rotate_earth_winds_to_hrrr_grid,
     sample_grid_bilinear,
 )
-from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc
+from ..schema import ObservationMetadata, PointObservationSet, as_utc, format_utc
 from ._madis_archive import (
     HttpGet,
     download_hourly_archive,
     explicit_archive_file,
     find_local_hourly_archive,
 )
+from ._madis_common import validate_point_source
 from ._normalization import surface_normalization_stats
 from ._point_common import (
     nearest_time_key,
@@ -84,10 +85,7 @@ class MadisMaritimeAsset:
 
 
 def _validate_source(config: ObservationSourceConfig, operation: str) -> None:
-    if config.source_type != "madis_maritime":
-        raise ValueError(f"MADIS maritime {operation} requires source_type='madis_maritime'.")
-    if config.representation is not ObservationKind.POINT:
-        raise ValueError("MADIS maritime observations must use the point representation.")
+    validate_point_source(config, "madis_maritime", "MADIS maritime", operation)
 
 
 def download_madis_maritime(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import logging
 import math
 from pathlib import Path
@@ -25,7 +25,6 @@ from ..grids import (
     rotate_earth_winds_to_hrrr_grid,
 )
 from ..schema import (
-    ObservationKind,
     ObservationMetadata,
     PointObservationSet,
     as_utc,
@@ -40,6 +39,13 @@ from ._madis_archive import (
     download_hourly_archive,
     explicit_archive_file,
     find_local_hourly_archive,
+)
+from ._madis_common import (
+    epoch_time as _epoch_time,
+    numbers as _numbers,
+    qc_passes,
+    strings as _strings,
+    validate_point_source,
 )
 
 
@@ -82,10 +88,7 @@ class MadisAcarsAsset:
 
 
 def _validate_source(config: ObservationSourceConfig, operation: str) -> None:
-    if config.source_type != "madis_acars":
-        raise ValueError(f"MADIS ACARS {operation} requires source_type='madis_acars'.")
-    if config.representation is not ObservationKind.POINT:
-        raise ValueError("MADIS ACARS observations must use the point representation.")
+    validate_point_source(config, "madis_acars", "MADIS ACARS", operation)
 
 
 def download_madis_acars(
@@ -143,50 +146,8 @@ def madis_acars_asset_from_path(path: str | Path) -> MadisAcarsAsset:
     return MadisAcarsAsset(result.paths, result.request_urls, result.retrieved_at)
 
 
-def _decode_strings(values: Any) -> np.ndarray:
-    array = np.asarray(values)
-    if array.ndim > 1 and array.dtype.kind in "SU":
-        if array.dtype.kind == "S":
-            return np.asarray(
-                [b"".join(row.tolist()).decode("utf-8", errors="replace").strip() for row in array]
-            )
-        return np.asarray(["".join(row.tolist()).strip() for row in array])
-    if array.dtype.kind == "S":
-        return np.char.strip(np.char.decode(array, "utf-8", errors="replace"))
-    return np.char.strip(array.astype(str))
-
-
-def _numbers(dataset: xr.Dataset, name: str, size: int, default: float = np.nan) -> np.ndarray:
-    if name not in dataset:
-        return np.full(size, default, dtype=np.float64)
-    values = np.asarray(dataset[name].values, dtype=np.float64)
-    if values.shape != (size,):
-        raise ValueError(f"MADIS variable {name!r} must have shape ({size},).")
-    values = values.copy()
-    values[~np.isfinite(values) | (np.abs(values) >= 9.0e30)] = np.nan
-    return values
-
-
-def _strings(dataset: xr.Dataset, name: str, size: int) -> np.ndarray:
-    if name not in dataset:
-        return np.full(size, "", dtype=str)
-    values = _decode_strings(dataset[name].values)
-    if values.shape != (size,):
-        raise ValueError(f"MADIS variable {name!r} must have {size} records.")
-    return values.astype(str)
-
-
 def _qc_passes(descriptor: str) -> bool:
-    return descriptor.strip().upper() not in _REJECTED_QC
-
-
-def _epoch_time(value: float) -> datetime | None:
-    if not np.isfinite(value):
-        return None
-    try:
-        return datetime.fromtimestamp(float(value), tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return None
+    return qc_passes(descriptor, _REJECTED_QC)
 
 
 def _pressure_from_pressure_altitude_meters(altitude_m: float) -> float:

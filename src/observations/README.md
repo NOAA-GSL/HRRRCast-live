@@ -46,6 +46,28 @@ src/observations/default_config.json
 
 The retrieval and preparation CLIs dispatch every source type in the default catalog, including `goes_winds`, `madis_mesonet`, `madis_acars`, `madis_profiler`, `madis_maritime`, `ascat`, `ndbc`, and `nexrad_vwp`. With no `--source` argument, they process every enabled source in configuration order. Repeat `--source` to select one or more source IDs explicitly. Each prepared source writes one self-describing canonical archive named `<source_id>_obs.npz`.
 
+## How to read the source code
+
+Start with `schema.py` for the two output contracts, then read one small source
+end to end before opening the larger implementations. `madis_profiler.py` is a
+representative point source; `goes.py` is a representative dense source.
+
+Source modules follow the same order:
+
+1. constants describe the provider, supported fields, and QC policy;
+2. an asset dataclass records local files and retrieval provenance;
+3. `download_*`, `find_local_*`, and `*_asset_from_path` obtain an asset;
+4. private readers select and convert source-native reports; and
+5. `prepare_*_observations` maps data to model channels and writes a canonical
+  point or dense archive.
+
+Underscore-prefixed modules contain shared mechanics rather than source policy.
+In particular, `_madis_archive.py` owns MADIS download/cache behavior and
+`_madis_common.py` owns repeated MADIS NetCDF decoding. QC thresholds, physical
+conversions, report selection, and metadata remain beside the source that
+defines them. This separation is intentional: shared file-format mechanics can
+be reused, while scientifically meaningful behavior stays visible and testable.
+
 ## Directory and file responsibilities
 
 | File | Responsibility |
@@ -66,6 +88,7 @@ The retrieval and preparation CLIs dispatch every source type in the default cat
 | `sources/ascat.py` | PO.DAAC ASCAT CMR discovery, Earthdata download, quality filtering, and surface U/V point preparation. |
 | `sources/madis_maritime.py` | Public MADIS fixed/moving maritime retrieval, receipt-time filtering, QC, and surface point preparation. |
 | `sources/madis_acars.py` | MADIS archived aircraft report retrieval and pressure-level wind/temperature/moisture preparation. |
+| `sources/_madis_common.py` | Shared MADIS source validation, scalar/string decoding, fill-value handling, and epoch conversion. |
 | `sources/goes_winds.py` | GOES-R full-disk Derived Motion Winds discovery, multi-band download, DQF filtering, pressure mapping, and U/V point preparation. |
 | `sources/__init__.py` | Public exports for source-specific implementations. |
 | `__init__.py` | Public configuration, schema, and shared grid-operation exports. |

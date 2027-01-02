@@ -31,7 +31,7 @@ from ..grids import (
     load_hrrr_grid,
     rotate_earth_winds_to_hrrr_grid,
 )
-from ..schema import ObservationKind, ObservationMetadata, PointObservationSet, as_utc, format_utc
+from ..schema import ObservationMetadata, PointObservationSet, as_utc, format_utc
 from ._normalization import pressure_normalization_stats
 from ._point_common import (
     nearest_time_key,
@@ -42,6 +42,7 @@ from ._madis_archive import (
     explicit_archive_file,
     find_local_hourly_archive,
 )
+from ._madis_common import validate_point_source
 
 LOGGER = logging.getLogger(__name__)
 _DEFAULT_ENDPOINT = "https://madis-data.ncep.noaa.gov"
@@ -79,10 +80,7 @@ class MadisProfilerAsset:
 
 
 def _validate_source(config: ObservationSourceConfig, operation: str) -> None:
-    if config.source_type != "madis_profiler":
-        raise ValueError(f"MADIS profiler {operation} requires source_type='madis_profiler'.")
-    if config.representation is not ObservationKind.POINT:
-        raise ValueError("MADIS profiler observations must use the point representation.")
+    validate_point_source(config, "madis_profiler", "MADIS profiler", operation)
 
 
 def download_madis_profiler(
